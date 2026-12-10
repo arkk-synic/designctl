@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.7.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.8.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -40,6 +40,7 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **未變更 checkin** | 內容相同時釋放租約、不產生新版本 |
 | **樂觀 checkin** | `checkin` 必須帶 `base_rev`；版本已前進就 `409`，不會無聲覆蓋 |
 | **快照** | 不可變的 `path -> revision` manifest；restore 重建目錄並逐一驗證 sha256 |
+| **變更註記（Markdown）** | 每個版本可附 Markdown 註記（問題/需求/改動/原因/驗證），可依版本查詢、審查頁顯示 |
 | **證據** | 把模擬/驗證結果掛到 ticket 與版本上 |
 | **機器上下文** | `GET /context` 回傳精簡狀態包（物件、租約、快照、證據）給 LLM |
 | **人類審查** | `/review?project=...` HTML 頁面：變更、快照、簽核；`POST /signoff` 記錄核准 |
@@ -137,6 +138,20 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## 變更註記（Markdown）
+
+版本不只是雜湊值：checkin 時可附結構化 Markdown 註記，審查者可在 `/review` 或依版本查閱。
+
+```bash
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 \
+  -m "bias tweak" --note-file notes/bias-tweak-r4.md
+$CLI note chip amp/netlist.scs 4
+$CLI history chip amp/netlist.scs --notes
+```
+
+範本：[examples/change-note-template.md](examples/change-note-template.md)（問題/需求/改動/原因/驗證/風險）。
+註記上限 64 KiB，存於 store，審查頁以轉義方式顯示。`revert`、`rollback`、`merge` 也接受 `--note-file`。
 
 ## 兩個代理同時要同一個檔案
 
@@ -244,6 +259,7 @@ $CLI branch close chip feature-x --status merged
 | POST | `/signoff` | 記錄人類核准/駁回 |
 | GET | `/audit` | 寫入稽核軌跡 |
 | GET | `/review` | 人類審查 HTML |
+| GET | `/note` | 查詢指定版本的 Markdown 變更註記 |
 | GET | `/generations` | 里程碑快照（代次）列表 |
 | GET | `/verify` | 完整性 + 引用 blob + 數量 |
 | POST | `/revert` | 單一物件退回舊版本（產生新版本） |
@@ -300,6 +316,7 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 2. Virtuoso/OA 感知的套件自動辨識（依 cellview 結構自動找成員）
 3. ~~分支與合併（fast-forward + 衝突）~~ (v0.5)
 4. ~~合併預覽、租約 wait/takeover（同檔競爭）~~ (v0.7)
+5. ~~每個版本的 Markdown 變更註記~~ (v0.8)
 4. ~~備份/還原/驗證與代次回滾~~ (v0.6)
 5. 3-way diff 與合併策略
 6. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)

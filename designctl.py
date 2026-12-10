@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS blocks(id TEXT PRIMARY KEY, project TEXT, name TEXT, 
 CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, project TEXT, block TEXT, path TEXT, kind TEXT,
   current_rev INTEGER DEFAULT 0, current_sha TEXT, updated_at REAL, UNIQUE(project,path));
 CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY, object_id TEXT, rev INTEGER, sha TEXT, size INTEGER,
-  actor TEXT, ticket TEXT, message TEXT, created_at REAL, parents TEXT, branch TEXT DEFAULT 'main');
+  actor TEXT, ticket TEXT, message TEXT, created_at REAL, parents TEXT, branch TEXT DEFAULT 'main',
+  note TEXT);
 CREATE TABLE IF NOT EXISTS leases(object_id TEXT, branch TEXT DEFAULT 'main', holder TEXT, ticket TEXT,
   expires_at REAL, created_at REAL, PRIMARY KEY(object_id, branch));
 CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, project TEXT, name TEXT, manifest TEXT, actor TEXT, created_at REAL,
@@ -105,6 +106,7 @@ ROLE_RULES = {
     "/restore": {"admin", "writer"},
     "/evidence": {"admin", "writer"},
     "/diff": {"reader"},
+    "/note": {"reader"},
     "/history": {"reader"},
     "/manifest": {"reader"},
     "/changes": {"reader"},
@@ -361,13 +363,13 @@ def sync_object_if_main(con, obj_id, branch, rev, sha):
                     (rev, sha, time.time(), obj_id))
 
 
-def branch_revision(con, obj, branch, sha, size, actor, ticket, message, parents_rev=None):
+def branch_revision(con, obj, branch, sha, size, actor, ticket, message, parents_rev=None, note=None):
     rev, _ = branch_head(con, obj["id"], branch)
     new_rev = rev + 1
-    con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents,branch) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+    con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents,branch,note) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
                 (new_id("rev"), obj["id"], new_rev, sha, size, actor, ticket, message, time.time(),
-                 json.dumps([parents_rev if parents_rev is not None else rev]), branch))
+                 json.dumps([parents_rev if parents_rev is not None else rev]), branch, note))
     set_branch_head(con, obj["id"], branch, new_rev, sha)
     sync_object_if_main(con, obj["id"], branch, new_rev, sha)
     return new_rev
@@ -780,6 +782,9 @@ def op_checkin(body):
     actor = body.get("actor") or "agent"
     ticket = body.get("ticket") or "adhoc"
     message = body.get("message") or ""
+    note = body.get("note")
+    if note is not None:
+        require(isinstance(note, str) and len(note) <= 64 * 1024, 400, "note must be a string <= 64 KiB")
     src = body.get("workspace_file") or os.path.join(WS, ticket, path)
     force = bool(body.get("force"))
     branch = body.get("branch") or DEFAULT_BRANCH
@@ -813,11 +818,12 @@ def op_checkin(body):
         con.close()
         return {"object": path, "branch": branch, "rev": head_rev, "sha256": sha,
                 "kind": obj["kind"], "unchanged": True, "members": members}
-    rev = branch_revision(con, obj, branch, sha, size, actor, ticket, message, head_rev)
+    rev = branch_revision(con, obj, branch, sha, size, actor, ticket, message, head_rev, note)
     if gate and gate.get("_evidence_id"):
         con.execute("UPDATE evidence SET created_at=? WHERE id=?", (time.time(), gate["_evidence_id"]))
     con.execute("DELETE FROM leases WHERE object_id=? AND branch=?", (obj["id"], branch))
-    detail = {"rev": rev, "sha": sha, "ticket": ticket, "message": message, "branch": branch}
+    detail = {"rev": rev, "sha": sha, "ticket": ticket, "message": message, "branch": branch,
+              "note_chars": len(note) if note else 0}
     if members is not None:
         detail["package_members"] = members
     if gate is not None:
@@ -967,13 +973,28 @@ def op_history(body):
     con = db()
     obj = get_object(con, project, path)
     require(obj is not None, 404, "object not found")
-    rows = con.execute("SELECT rev,sha,size,actor,ticket,message,created_at,COALESCE(branch,'main') branch "
-                       "FROM revisions WHERE object_id=? ORDER BY rev", (obj["id"],)).fetchall()
+    include_notes = bool(body.get("notes"))
+    cols = "rev,sha,size,actor,ticket,message,created_at,COALESCE(branch,'main') branch" + (",note" if include_notes else "")
+    rows = con.execute(f"SELECT {cols} FROM revisions WHERE object_id=? ORDER BY rev", (obj["id"],)).fetchall()
     branch = body.get("branch")
     head = branch_head(con, obj["id"], branch) if branch else (obj["current_rev"], obj["current_sha"])
     con.close()
     return {"object": path, "branch": branch or DEFAULT_BRANCH, "current_rev": head[0],
             "revisions": [dict(r) for r in rows]}
+
+
+def op_note(body):
+    project = body["project"]
+    path = body["path"]
+    rev = int(body["rev"])
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    row = con.execute("SELECT rev,sha,size,actor,ticket,message,created_at,COALESCE(branch,'main') branch,note "
+                      "FROM revisions WHERE object_id=? AND rev=?", (obj["id"], rev)).fetchone()
+    con.close()
+    require(row is not None, 404, f"revision {rev} not found")
+    return {"object": path, **dict(row), "note": row["note"] or ""}
 
 
 def op_diff(body):
@@ -1239,6 +1260,9 @@ def op_revert(body):
     actor = body.get("actor") or "agent"
     ticket = body.get("ticket") or "adhoc"
     message = body.get("message") or f"revert to r{target}"
+    note = body.get("note")
+    if note is not None:
+        require(isinstance(note, str) and len(note) <= 64 * 1024, 400, "note must be a string <= 64 KiB")
     branch = body.get("branch") or DEFAULT_BRANCH
     con = db()
     require_branch(con, project, branch)
@@ -1251,7 +1275,7 @@ def op_revert(body):
                       "WHERE object_id=? AND rev=?", (obj["id"], target)).fetchone()
     require(row is not None, 404, f"revision {target} not found")
     head_rev, _ = branch_head(con, obj["id"], branch)
-    new_rev = branch_revision(con, obj, branch, row["sha"], row["size"], actor, ticket, message, head_rev)
+    new_rev = branch_revision(con, obj, branch, row["sha"], row["size"], actor, ticket, message, head_rev, note)
     con.execute("DELETE FROM leases WHERE object_id=? AND branch=?", (obj["id"], branch))
     audit(con, actor, "revert", f"{project}:{path}@{branch}",
           {"from_rev": head_rev, "to_rev": target, "to_branch": row["b"], "new_rev": new_rev,
@@ -1267,6 +1291,9 @@ def op_rollback(body):
     mode = body.get("mode") or "commit"
     actor = body.get("actor") or "agent"
     ticket = body.get("ticket") or "adhoc"
+    note = body.get("note")
+    if note is not None:
+        require(isinstance(note, str) and len(note) <= 64 * 1024, 400, "note must be a string <= 64 KiB")
     require(mode in ("commit", "checkout"), 400, "mode must be commit or checkout")
     if mode == "checkout":
         r = op_restore({"project": project, "name": snapshot, "dest": body.get("dest")})
@@ -1293,7 +1320,7 @@ def op_rollback(body):
         row = con.execute("SELECT size FROM revisions WHERE object_id=? AND rev=?", (obj["id"], meta.get("rev"))).fetchone()
         size = row["size"] if row else 0
         new_rev = branch_revision(con, obj, branch, meta.get("sha256"), size, actor, ticket,
-                                  f"rollback to snapshot {snapshot}", head_rev)
+                                  f"rollback to snapshot {snapshot}", head_rev, note)
         changed.append({"path": path, "rev": new_rev, "sha256": meta.get("sha256")})
     audit(con, actor, "rollback", f"{project}/{snapshot}@{branch}",
           {"mode": "commit", "branch": branch, "changed": len(changed), "skipped": len(skipped), "missing": len(missing)})
@@ -1471,6 +1498,9 @@ def op_merge(body):
     actor = body.get("actor") or "agent"
     ticket = body.get("ticket") or "adhoc"
     message = body.get("message") or ""
+    note = body.get("note")
+    if note is not None:
+        require(isinstance(note, str) and len(note) <= 64 * 1024, 400, "note must be a string <= 64 KiB")
     strategy = body.get("strategy")
     require(source, 400, "source branch required")
     require(source != target, 409, "source and target are the same branch")
@@ -1492,7 +1522,7 @@ def op_merge(body):
         size = size_row["size"] if size_row else 0
         head_rev, _ = branch_head(con, obj["id"], target)
         new_rev = branch_revision(con, obj, target, sha, size, actor, ticket,
-                                  f"merge {source}->{target}: {message}".strip(), head_rev)
+                                  f"merge {source}->{target}: {message}".strip(), head_rev, note)
         merged.append({"path": obj["path"], "rev": new_rev, "sha256": sha, "mode": kind})
     audit(con, actor, "merge", f"{project}:{source}->{target}",
           {"merged": len(merged), "skipped": len(skipped), "conflicts": 0, "strategy": strategy})
@@ -1538,6 +1568,7 @@ ROUTES = {
     ("POST", "/restore"): op_restore,
     ("POST", "/history"): op_history,
     ("POST", "/diff"): op_diff,
+    ("POST", "/note"): op_note,
     ("POST", "/evidence"): op_evidence_add,
     ("GET", "/evidence"): op_evidence_list,
     ("POST", "/changes"): op_changes,
@@ -1566,6 +1597,7 @@ GET_MAP = {
     "/audit": op_audit_list,
     "/gate": op_gate_get,
     "/status": op_status,
+    "/note": op_note,
     "/leases": op_leases,
     "/branches": op_branch_list,
     "/generations": op_generations,
@@ -1579,7 +1611,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.7.1"
+    server_version = "designctl/0.8"
 
     def log_message(self, *a):
         pass
@@ -1663,7 +1695,8 @@ class Handler(BaseHTTPRequestHandler):
         con = db()
         rows = []
         if project:
-            rows = con.execute("""SELECT r.rev,r.sha,r.actor,r.ticket,r.message,datetime(r.created_at,'unixepoch','localtime') t,o.path
+            rows = con.execute("""SELECT r.rev,r.sha,r.actor,r.ticket,r.message,r.note,
+                                  datetime(r.created_at,'unixepoch','localtime') t,o.path
                                   FROM revisions r JOIN objects o ON o.id=r.object_id WHERE o.project=?
                                   ORDER BY r.created_at DESC LIMIT 200""", (project,)).fetchall()
         snaps = con.execute("SELECT name,actor,datetime(created_at,'unixepoch','localtime') t FROM snapshots WHERE project=? ORDER BY created_at DESC LIMIT 20", (project,)).fetchall() if project else []
@@ -1673,13 +1706,21 @@ class Handler(BaseHTTPRequestHandler):
         def esc(s):
             return str(s).replace("&", "&amp;").replace("<", "&lt;")
 
+        def note_block(n):
+            if not n:
+                return ""
+            return (f"<details><summary>change note</summary>"
+                    f"<pre class=note>{esc(n)}</pre></details>")
+
         items = "".join(f"<li>[r{r['rev']}] {esc(r['path'])} — {esc(r['actor'])}/{esc(r['ticket'])}: "
-                        f"{esc(r['message'])} <span class=muted>{esc(r['t'])} sha={esc(r['sha'][:12])}</span></li>" for r in rows)
+                        f"{esc(r['message'])} <span class=muted>{esc(r['t'])} sha={esc(r['sha'][:12])}</span>"
+                        f"{note_block(r['note'])}</li>" for r in rows)
         snap_items = "".join(f"<li>{esc(s['name'])} by {esc(s['actor'])} <span class=muted>{esc(s['t'])}</span></li>" for s in snaps)
         sig_items = "".join(f"<li>{esc(s['snapshot'])} — {esc(s['decision'])} by {esc(s['actor'])}: {esc(s['note'])}</li>" for s in sigs)
         html = f"""<!doctype html><meta charset=utf-8><title>designctl review — {esc(project)}</title>
 <style>body{{font:14px/1.5 system-ui,sans-serif;max-width:1000px;margin:2em auto;padding:0 1em}}
-.muted{{color:#888;font-size:.9em}} code{{background:#f4f4f4;padding:.1em .3em}}</style>
+.muted{{color:#888;font-size:.9em}} code{{background:#f4f4f4;padding:.1em .3em}}
+.note{{white-space:pre-wrap;background:#f7f7f9;border-left:3px solid #bbb;padding:.6em;margin:.3em 0;font:12px/1.45 ui-monospace,monospace}}</style>
 <h1>designctl review <span class=muted>{esc(project) or "(specify ?project=)"}</span></h1>
 <h2>Changes</h2><ul>{items or '<li>none</li>'}</ul>
 <h2>Snapshots</h2><ul>{snap_items or '<li>none</li>'}</ul>

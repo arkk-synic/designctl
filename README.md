@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.7.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.8.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -40,6 +40,7 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **No-op check-in** | Checking in unchanged content releases the lease and creates no revision |
 | **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
 | **Snapshots** | Immutable `path -> revision` manifests; restore rebuilds the tree and verifies every sha256 |
+| **Change notes (Markdown)** | Every revision can carry a Markdown note: problem, requirement, change, why, verification; queryable per revision and shown in the review page |
 | **Evidence** | Attach simulation/verification results to a ticket and a revision |
 | **Machine context** | `GET /context` returns a compact state bundle for an LLM (objects, leases, snapshots, evidence) |
 | **Human review** | `/review?project=...` HTML page: changes, snapshots, signoffs; `POST /signoff` records approval |
@@ -145,6 +146,24 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## Change notes (Markdown)
+
+A revision is not just a hash — it can carry a structured Markdown note. Agents attach it on
+check-in; reviewers read it in `/review` or fetch it per revision.
+
+```bash
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 \
+  -m "bias tweak" --note-file notes/bias-tweak-r4.md
+
+$CLI note chip amp/netlist.scs 4          # fetch the note for revision 4
+$CLI history chip amp/netlist.scs --notes # history including notes
+```
+
+Template: [examples/change-note-template.md](examples/change-note-template.md) — problem, requirement,
+change, why, verification, risks. Notes are capped at 64 KiB, stored in the store, and rendered
+(escaped) in the human review page. `revert`, `rollback` and `merge` accept `--note-file` too, so
+recovery and merge actions are documented the same way.
 
 ## When two agents want the same file
 
@@ -274,6 +293,7 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/signoff` | record a human approval/rejection |
 | GET | `/audit` | write-operation audit trail |
 | GET | `/review` | human review HTML page |
+| GET | `/note` | fetch the Markdown change note of one revision |
 | GET | `/generations` | list milestone snapshots (generations) | 
 | GET | `/verify` | integrity + referenced blobs + counts |
 | POST | `/revert` | revert one object to an old revision (new revision) |
@@ -330,6 +350,7 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 2. Virtuoso/OA-aware package detection (automatic member discovery from cellview structure)
 3. ~~branches and merge (fast-forward + conflicts)~~ (v0.5)
 4. ~~merge preview, lease wait/takeover (same-file contention)~~ (v0.7)
+5. ~~Markdown change notes per revision~~ (v0.8)
 4. ~~backup/restore/verify and generation rollback~~ (v0.6)
 5. 3-way diff and merge policies
 6. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)

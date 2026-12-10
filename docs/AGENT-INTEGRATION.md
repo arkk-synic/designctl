@@ -26,7 +26,11 @@ system instructions.
    re-read, re-apply your change if it still makes sense, and retry with the new base.
 5. **Snapshot at milestones.** A milestone (first working simulation, layout complete, tape-out
    candidate) is a `snapshot`. Progress must be reproducible from a snapshot.
-6. **Evidence, not claims.** Every result you report must be attached with `evidence` (command, metrics,
+6. **Attach a change note.** Every check-in (and revert/rollback/merge) should carry a Markdown
+   note using [examples/change-note-template.md](../examples/change-note-template.md): problem,
+   requirement/ticket, what changed, why this way, how verified, remaining risks. Use
+   `--note-file <path>` so the note is reviewable and stored with the revision.
+7. **Evidence, not claims.** Every result you report must be attached with `evidence` (command, metrics,
    artifact paths, revision). Reviewers look at evidence.
 7. **Humans sign.** Never call `signoff` as an agent. Sign-off is reserved for humans.
 8. **Renew long leases.** A TTL default of 900 s is short for long regressions; call

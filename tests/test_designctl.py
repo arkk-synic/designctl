@@ -843,6 +843,81 @@ class ConcurrencyPolicyTest(unittest.TestCase):
         self.assertEqual(r["http"], 409)
 
 
+class NoteTest(unittest.TestCase):
+    """Markdown change notes on revisions."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-note-")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN="tok", DESIGNCTL_PORT=str(cls.port))
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": "tok"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def test_notes(self):
+        note = ("# Change note r1\n\n## Problem\nbias drift\n\n## Requirement\nT-42\n\n"
+                "## Change\nincrease W\n\n## Why\nloop gain\n\n## Verification\nac tt/ff/ss\n")
+        self.assertTrue(self.call("POST", "/project", {"name": "nt", "actor": "t"})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "nt", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1", "create": True})["ok"])
+        wf = os.path.join(self.tmp.name, "store", "workspaces", "T1", "a.scs")
+        os.makedirs(os.path.dirname(wf), exist_ok=True)
+        with open(wf, "w") as f:
+            f.write("v1\n")
+        r = self.call("POST", "/checkin", {"project": "nt", "path": "a.scs", "actor": "A", "ticket": "T1",
+                                           "base_rev": 0, "message": "bias", "note": note})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["rev"], 1)
+        got = self.call("GET", "/note?project=nt&path=a.scs&rev=1")
+        self.assertTrue(got["ok"], got)
+        self.assertEqual(got["note"], note)
+        h = self.call("GET", "/history?project=nt&path=a.scs&notes=1")
+        self.assertEqual(h["revisions"][0]["note"], note)
+        h2 = self.call("GET", "/history?project=nt&path=a.scs")
+        self.assertNotIn("note", h2["revisions"][0])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "nt", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])
+        r = self.call("POST", "/revert", {"project": "nt", "path": "a.scs", "rev": 1, "actor": "A",
+                                          "ticket": "T1", "message": "rollback", "note": "# revert note"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.call("GET", "/note?project=nt&path=a.scs&rev=2")["note"], "# revert note")
+        r = self.call("POST", "/checkout", {"project": "nt", "path": "a.scs", "actor": "A", "ticket": "T1"})
+        self.assertTrue(r["ok"])
+        with open(wf, "a") as f:
+            f.write("v2\n")
+        r = self.call("POST", "/checkin", {"project": "nt", "path": "a.scs", "actor": "A", "ticket": "T1",
+                                           "base_rev": 2, "note": "x" * (65 * 1024)})
+        self.assertEqual(r["http"], 400)
+        page = urllib.request.urlopen(self.url + "/review?project=nt").read().decode()
+        self.assertIn("bias drift", page)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

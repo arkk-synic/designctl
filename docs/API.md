@@ -100,7 +100,12 @@ Re-checkout by the same `actor`+`ticket` renews the lease. A different actor/tic
 ### POST /checkin
 
 Fields: `project`, `path`, `actor`, `ticket`, `base_rev` (required unless `force`), `message`,
-`branch` (default `main`), `workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
+`branch` (default `main`), `note` (optional Markdown change note, <= 64 KiB),
+`workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
+
+The note is the "why" of the change: problem, requirement, what changed, why this way, how it was
+verified. `revert`, `rollback` and `merge` accept the same `note` field. Template:
+[`examples/change-note-template.md`](../examples/change-note-template.md).
 
 ```bash
 curl -s -X POST localhost:3091/checkin -H "X-Design-Token: $T" \
@@ -135,6 +140,18 @@ curl -s "localhost:3091/gate?project=chip" -H "X-Design-Token: $T"
 Environment available to the command: `DESIGNCTL_PROJECT`, `DESIGNCTL_ACTOR`,
 `DESIGNCTL_TICKET`, `DESIGNCTL_WORKSPACE`. Every run is stored as `gate` evidence
 (stdout/stderr/return code/result/duration).
+
+### GET /note?project=chip&path=amp/netlist.scs&rev=4
+
+Fetch the Markdown change note of a revision.
+
+```json
+{"ok":true,"object":"amp/netlist.scs","rev":4,"sha":"...","actor":"A","ticket":"T1",
+ "message":"bias tweak","branch":"main","note":"# Change note\n\n## Problem\n..."}
+```
+
+`GET /history` accepts `&notes=1` to include notes in the revision list. Notes are also rendered
+(escaped) in `/review`.
 
 ### POST /lease/takeover  (admin)
 

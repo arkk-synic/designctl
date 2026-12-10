@@ -97,6 +97,11 @@ def main():
                 body["gate"] = False
             if arg(rest, "--gate-timeout"):
                 body["gate_timeout"] = int(arg(rest, "--gate-timeout"))
+            note_file = arg(rest, "--note-file")
+            if note_file:
+                body["note"] = open(note_file, encoding="utf-8").read()
+            elif arg(rest, "--note"):
+                body["note"] = arg(rest, "--note")
             emit(call("POST", "/checkin", body))
         elif cmd == "release":
             emit(call("POST", "/lease/release", {"project": rest[0], "path": rest[1], "actor": actor,
@@ -117,7 +122,12 @@ def main():
         elif cmd in ("restore-snapshot", "materialize"):
             emit(call("POST", "/restore", {"project": rest[0], "name": rest[1], "dest": arg(rest, "--dest")}))
         elif cmd == "history":
-            emit(call("GET", f"/history?project={rest[0]}&path={rest[1]}"))
+            extra = "&notes=1" if "--notes" in rest else ""
+            emit(call("GET", f"/history?project={rest[0]}&path={rest[1]}{extra}"))
+        elif cmd == "note":
+            branch = arg(rest, "--branch")
+            bq = f"&branch={branch}" if branch else ""
+            emit(call("GET", f"/note?project={rest[0]}&path={rest[1]}&rev={rest[2]}{bq}"))
         elif cmd == "diff":
             emit(call("GET", f"/diff?project={rest[0]}&path={rest[1]}&a={arg(rest, '--a')}&b={arg(rest, '--b')}"))
         elif cmd == "evidence":
@@ -129,9 +139,15 @@ def main():
         elif cmd == "context":
             emit(call("GET", f"/context?project={rest[0]}"))
         elif cmd == "revert":
-            emit(call("POST", "/revert", {"project": rest[0], "path": rest[1], "rev": int(rest[2]),
-                                          "actor": actor, "ticket": ticket, "message": msg,
-                                          "branch": arg(rest, "--branch", "main")}))
+            body = {"project": rest[0], "path": rest[1], "rev": int(rest[2]),
+                    "actor": actor, "ticket": ticket, "message": msg,
+                    "branch": arg(rest, "--branch", "main")}
+            note_file = arg(rest, "--note-file")
+            if note_file:
+                body["note"] = open(note_file, encoding="utf-8").read()
+            elif arg(rest, "--note"):
+                body["note"] = arg(rest, "--note")
+            emit(call("POST", "/revert", body))
         elif cmd == "rollback":
             emit(call("POST", "/rollback", {"project": rest[0], "name": rest[1],
                                             "mode": arg(rest, "--mode", "commit"),
@@ -156,6 +172,11 @@ def main():
                     "target": arg(rest, "--target", "main"),
                     "actor": actor, "ticket": ticket, "message": msg,
                     "strategy": arg(rest, "--strategy")}
+            note_file = arg(rest, "--note-file")
+            if note_file:
+                body["note"] = open(note_file, encoding="utf-8").read()
+            elif arg(rest, "--note"):
+                body["note"] = arg(rest, "--note")
             emit(call("POST", "/merge/preview" if "--preview" in rest else "/merge", body))
         elif cmd == "lease":
             if rest and rest[0] == "takeover":
