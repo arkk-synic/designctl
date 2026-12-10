@@ -8,7 +8,7 @@ designctl は、複数の AI エージェントが同じチッププロジェク
 
 Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
 
-ステータス: **MVP (v0.11.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+ステータス: **MVP (v0.12.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
 
 ## なぜ必要か
 
@@ -40,6 +40,9 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **無変更チェックイン** | 内容が同じならリースを解放し、リビジョンを作らない |
 | **楽観的チェックイン** | `checkin` は `base_rev` 必須。古い base は `409`（無言の上書きを防ぐ） |
 | **スナップショット** | 不変の `path -> revision` マニフェスト。restore はツリーを再構築し全 sha256 を検証 |
+| **PDK オプションスキャン** | `pdk scan` が LEF/tech/model から配線層・カット層・容量候補を根拠(file:line)付きで提示（利用前に確認） |
+| **ゲートのプロセス要件** | ゲートでプロセス版/コード/オプション/コーナーを要求可能。不一致の check-in は 409 |
+| **定時バックアップと通知** | `contrib/designctl-backup.*`: 毎時・検証付き・保持付き（ミラー可）。ゲート失敗/プロセス不一致/マージ競合/サインオフを通知（`GET /notifications`、webhook 可） |
 | **読み取り専用 PDK レジストリ** | PDK は admin が一度登録（root・主要ファイル+sha256・版・許容オプション: メタル層/MIM 容量など）。設計者・エージェントは使用のみ |
 | **プロジェクト単位のプロセス(PDK)** | 各プロジェクトが独自のプロセス/PDK（名前・版・パス・コーナー）を束縛。sim リビジョンとスナップショットは使用プロセスを刻印 |
 | **アナログライブラリ分類** | `circuit` / `tb` / `sim` ライブラリを定義可能。sim リビジョンは使用した circuit/tb リビジョンを `refs` で固定 |
@@ -144,6 +147,36 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## PDK オプションスキャン
+
+登録前に PDK をスキャンして重要オプションを確認できます。
+
+```bash
+designctl pdk scan /home/syc/pdk/tsmc180bcd_gen2
+```
+
+配線層・カット層・容量候補と根拠（ファイル:行）を返します。ヒューリスティックなので、登録時に人が確認します。
+
+## ゲートのプロセス要件
+
+```bash
+designctl gate set chip --command "run_regression.sh" \
+  --require-version v1p6b --require-process-code T18BCD \
+  --require-option metal_stack=1P6M --require-option mim_cap=MIM_2fF \
+  --require-corners tt,ff,ss
+```
+
+一致しない check-in は `409 process check failed` となり通知されます。`require` のみ（command 空）も可（純粋なプロセスガード）。
+
+## 定時バックアップと通知
+
+```bash
+systemctl --user enable --now designctl-backup.timer
+designctl notifications --project chip --since 1796900000
+```
+
+`DESIGNCTL_WEBHOOK` 設定時は JSON POST で通知し、配送状態を保存します。バックアップ env: `DESIGNCTL_BACKUP_ROOT` / `DESIGNCTL_BACKUP_KEEP` / `DESIGNCTL_BACKUP_MIRROR`。
 
 ## PDK は読み取り専用・要確認の入力
 
@@ -305,6 +338,8 @@ fast-forward、両側が同じオブジェクトを変更した場合は 409（`
 | POST | `/block` | ブロック作成 |
 | POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` バッチ、`branch` |
 | POST | `/pdk` | PDK 登録（admin 専用・以後読み取り専用） |
+| POST | `/pdk/scan` | PDK ツリーのヒューリスティックスキャン |
+| GET | `/notifications` | 通知一覧（ゲート/プロセス/マージ/サインオフ） |
 | GET | `/pdks` | 登録済み PDK と整合性状態 |
 | POST | `/process` | プロジェクトのプロセス/PDK を確認・設定（admin） |
 | GET | `/process` | プロジェクトのプロセスを取得 |
@@ -387,6 +422,7 @@ $DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
 6. ~~circuit/tb/sim ライブラリ分類と sim refs~~ (v0.9)
 7. ~~プロジェクト単位プロセス(PDK)の刻印~~ (v0.10)
 8. ~~読み取り専用 PDK レジストリ・オプション検証・ドリフト検出~~ (v0.11)
+9. ~~PDK オプションスキャン・ゲートのプロセス要件・定時バックアップ+通知~~ (v0.12)
 4. ~~バックアップ/リストア/検証と世代ロールバック~~ (v0.6)
 5. 3-way diff とマージポリシー
 6. ~~チェックイン/アウトのモード、revert とスナップショットロールバック~~ (v0.4)

@@ -68,7 +68,10 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, 
   target TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS signoffs(id TEXT PRIMARY KEY, project TEXT, snapshot TEXT, actor TEXT, decision TEXT,
   note TEXT, created_at REAL);
-CREATE TABLE IF NOT EXISTS gates(project TEXT PRIMARY KEY, command TEXT, enabled INTEGER DEFAULT 0, updated_at REAL);
+CREATE TABLE IF NOT EXISTS gates(project TEXT PRIMARY KEY, command TEXT, enabled INTEGER DEFAULT 0,
+  require_json TEXT, updated_at REAL);
+CREATE TABLE IF NOT EXISTS notifications(id TEXT PRIMARY KEY, created_at REAL, kind TEXT, project TEXT,
+  ref TEXT, message TEXT, payload TEXT, webhook_status TEXT);
 """
 
 
@@ -105,6 +108,7 @@ ROLE_RULES = {
     "/project": {"admin", "writer"},
     "/library": {"admin", "writer"},
     "/pdk": {"admin"},
+    "/pdk/scan": {"admin"},
     "/process": {"admin"},
     "/block": {"admin", "writer"},
     "/checkout": {"admin", "writer", "reader"},
@@ -514,11 +518,99 @@ def branch_revision(con, obj, branch, sha, size, actor, ticket, message, parents
     return new_rev
 
 
+# ---------------- notifications ----------------
+
+def notify_event(con, kind, project, ref, message, payload=None):
+    """Record a notification and deliver it to DESIGNCTL_WEBHOOK when configured."""
+    nid = new_id("ntf")
+    status = "off"
+    hook = os.environ.get("DESIGNCTL_WEBHOOK")
+    body = {"kind": kind, "project": project, "ref": ref, "message": message,
+            "payload": payload or {}, "created_at": time.time()}
+    if hook:
+        try:
+            req = urllib.request.Request(hook, data=json.dumps(body, ensure_ascii=False).encode("utf-8"),
+                                         headers={"Content-Type": "application/json"}, method="POST")
+            with urllib.request.urlopen(req, timeout=3) as r:
+                status = str(r.status)
+        except Exception as exc:
+            status = "error: " + str(exc)[:120]
+    con.execute("INSERT INTO notifications(id,created_at,kind,project,ref,message,payload,webhook_status) "
+                "VALUES(?,?,?,?,?,?,?,?)",
+                (nid, time.time(), kind, project, ref, message,
+                 json.dumps(payload or {}, ensure_ascii=False), status))
+    return nid
+
+
+def op_notifications(body):
+    con = db()
+    sql = "SELECT * FROM notifications"
+    where, params = [], []
+    if body.get("since"):
+        where.append("created_at > ?")
+        params.append(float(body["since"]))
+    if body.get("project"):
+        where.append("project = ?")
+        params.append(body["project"])
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY created_at DESC LIMIT ?"
+    params.append(int(body.get("limit") or 100))
+    rows = con.execute(sql, params).fetchall()
+    con.close()
+    out = []
+    for r in rows:
+        d = dict(r)
+        try:
+            d["payload"] = json.loads(d.get("payload") or "{}")
+        except json.JSONDecodeError:
+            d["payload"] = {}
+        out.append(d)
+    return {"notifications": out}
+
+
 # ---------------- gates ----------------
 
+def check_process_requirements(con, project, process, actor, ticket):
+    """Enforce the project's required process fields (version/code/options/corners)."""
+    row = con.execute("SELECT require_json FROM gates WHERE project=?", (project,)).fetchone()
+    if not row or not row["require_json"]:
+        return None
+    try:
+        req = json.loads(row["require_json"])
+    except json.JSONDecodeError:
+        return None
+    process = process or {}
+    problems = []
+    if req.get("version") and process.get("version") != req["version"]:
+        problems.append(f"version {process.get('version')!r} != required {req['version']!r}")
+    if req.get("process_code") and process.get("process_code") != req["process_code"]:
+        problems.append(f"process_code {process.get('process_code')!r} != required {req['process_code']!r}")
+    opts = req.get("options") or {}
+    have = process.get("options") or {}
+    for k, v in opts.items():
+        if have.get(k) != v:
+            problems.append(f"option {k}={have.get(k)!r} != required {v!r}")
+    corners = req.get("corners_include") or []
+    if corners:
+        got = set(process.get("corners") or [])
+        missing = [c for c in corners if c not in got]
+        if missing:
+            problems.append("missing corners: " + ",".join(missing))
+    if problems:
+        msg = "process check failed: " + "; ".join(problems)
+        notify_event(con, "gate.process_fail", project, ticket, msg,
+                     {"process": process.get("name"), "version": process.get("version"),
+                      "problems": problems})
+        con.commit()
+        con.close()
+        raise ApiError(409, msg)
+    return {"pass": True, "checked": [k for k in ("version", "process_code", "options", "corners_include") if req.get(k)]}
+
+
 def gate_config(con, project):
-    row = con.execute("SELECT command, enabled FROM gates WHERE project=?", (project,)).fetchone()
-    return row if row and row["command"] else None
+    row = con.execute("SELECT command, enabled, require_json FROM gates WHERE project=?", (project,)).fetchone()
+    return row if row and (row["command"] or row["require_json"]) else None
 
 
 def run_gate(con, project, actor, ticket, body, src):
@@ -528,7 +620,8 @@ def run_gate(con, project, actor, ticket, body, src):
     row = gate_config(con, project)
     if not row or not row["enabled"]:
         return None
-    require(row["command"].strip() != "", 409, "gate command is empty")
+    if not (row["command"] or "").strip():
+        return None  # process-requirements only gate, nothing to execute
     timeout = int(body.get("gate_timeout") or 300)
     cwd = src if os.path.isdir(src) else os.path.dirname(src)
     env = dict(os.environ, DESIGNCTL_PROJECT=project, DESIGNCTL_ACTOR=actor or "",
@@ -567,6 +660,9 @@ def run_gate(con, project, actor, ticket, body, src):
                 (evid, ticket, project, "gate", json.dumps(evidence_payload, ensure_ascii=False), actor, time.time()))
     result["_evidence_id"] = evid
     audit(con, actor, "gate.run", f"{project}:{ticket}", {"pass": result["pass"], "returncode": rc})
+    if not result["pass"]:
+        notify_event(con, "gate.fail", project, ticket, f"gate failed for {ticket}: {result.get('reason', '')}",
+                     {"evidence_id": evid, "result": result})
     return result
 
 
@@ -574,24 +670,38 @@ def op_gate_set(body):
     project = body["project"]
     command = body.get("command") or ""
     enabled = 1 if body.get("enabled", True) else 0
+    req = body.get("require") or {}
+    require(isinstance(req, dict), 400, "require must be an object")
+    if req.get("options") is not None:
+        require(isinstance(req["options"], dict), 400, "require.options must be an object")
+    if req.get("corners_include") is not None:
+        require(isinstance(req["corners_include"], list), 400, "require.corners_include must be a list")
     con = db()
     require(con.execute("SELECT 1 FROM projects WHERE name=?", (project,)).fetchone(), 404, "no project")
-    con.execute("INSERT INTO gates(project,command,enabled,updated_at) VALUES(?,?,?,?) "
+    con.execute("INSERT INTO gates(project,command,enabled,require_json,updated_at) VALUES(?,?,?,?,?) "
                 "ON CONFLICT(project) DO UPDATE SET command=excluded.command, enabled=excluded.enabled, "
-                "updated_at=excluded.updated_at", (project, command, enabled, time.time()))
-    audit(con, body.get("actor") or "human", "gate.set", project, {"enabled": enabled})
+                "require_json=excluded.require_json, updated_at=excluded.updated_at",
+                (project, command, enabled, json.dumps(req, ensure_ascii=False) if req else None, time.time()))
+    audit(con, body.get("actor") or "human", "gate.set", project,
+          {"enabled": enabled, "require": req})
     con.close()
-    return {"project": project, "command": command, "enabled": bool(enabled)}
+    return {"project": project, "command": command, "enabled": bool(enabled), "require": req}
 
 
 def op_gate_get(body):
     con = db()
-    row = con.execute("SELECT project,command,enabled,updated_at FROM gates WHERE project=?", (body["project"],)).fetchone()
+    row = con.execute("SELECT project,command,enabled,require_json,updated_at FROM gates WHERE project=?",
+                      (body["project"],)).fetchone()
     con.close()
     if not row:
         return {"project": body["project"], "configured": False}
+    req = {}
+    try:
+        req = json.loads(row["require_json"]) if row["require_json"] else {}
+    except json.JSONDecodeError:
+        req = {}
     return {"project": row["project"], "command": row["command"], "enabled": bool(row["enabled"]),
-            "updated_at": row["updated_at"], "configured": True}
+            "require": req, "updated_at": row["updated_at"], "configured": True}
 
 
 # ---------------- backup / restore / verify ----------------
@@ -813,6 +923,77 @@ def op_pdk_list(body):
                     "integrity": pdk_integrity(r)})
     con.close()
     return {"pdks": out}
+
+
+def scan_pdk_tree(root, max_files=4000):
+    """Best-effort scan of a PDK tree for metal layers and capacitor options.
+
+    Heuristics only: results are candidates with file:line evidence, not authority.
+    """
+    require(root and os.path.isdir(root), 400, "root must be an existing PDK directory")
+    routing, cut, caps = {}, {}, {}
+    evidence = []
+    scanned = 0
+    patterns = (".lef", ".tlef", ".tf", ".tcl", ".scs", ".mdl", ".pm", ".map")
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames[:] = [d for d in dirnames if not d.startswith(".")][:40]
+        for fn in filenames:
+            if scanned >= max_files:
+                break
+            low = fn.lower()
+            if not low.endswith(patterns):
+                continue
+            full = os.path.join(dirpath, fn)
+            try:
+                if os.path.getsize(full) > 20 * 1024 * 1024:
+                    continue
+                with open(full, encoding="utf-8", errors="ignore") as f:
+                    lines = f.readlines()
+            except OSError:
+                continue
+            scanned += 1
+            rel = os.path.relpath(full, root)
+            if low.endswith((".lef", ".tlef")):
+                last = None
+                for i, line in enumerate(lines):
+                    m = re.match(r"\s*LAYER\s+([A-Za-z][A-Za-z0-9_]*)\s*$", line)
+                    if m:
+                        last = m.group(1)
+                        continue
+                    if last and re.search(r"\bTYPE\s+(ROUTING|CUT)\b", line):
+                        typ = "ROUTING" if "ROUTING" in line else "CUT"
+                        bucket = routing if typ == "ROUTING" else cut
+                        if last not in bucket:
+                            bucket[last] = {"file": rel, "line": i + 1, "layer": last, "type": typ}
+                            if len(evidence) < 60:
+                                evidence.append({"file": rel, "line": i + 1, "text": line.strip()[:120]})
+                        last = None
+            else:
+                for i, line in enumerate(lines):
+                    for m in re.finditer(r"\b(subckt|section|model|cell)\s+([A-Za-z0-9_]*?(?:mim|mom|cap)[A-Za-z0-9_]*)\b",
+                                         line, re.IGNORECASE):
+                        name = m.group(2)
+                        key = name.lower()
+                        if key not in caps:
+                            caps[key] = {"name": name, "file": rel, "line": i + 1}
+                            if len(evidence) < 120:
+                                evidence.append({"file": rel, "line": i + 1, "text": line.strip()[:120]})
+    metals = sorted(routing.keys(), key=lambda x: (len(x), x))
+    return {
+        "root": os.path.abspath(root),
+        "files_scanned": scanned,
+        "routing_layers": metals,
+        "routing_layer_count": len(metals),
+        "cut_layers": sorted(cut.keys(), key=lambda x: (len(x), x)),
+        "metal_stack_candidates": metals,
+        "capacitor_candidates": sorted({v["name"] for v in caps.values()}),
+        "evidence": evidence,
+        "note": "heuristic scan: confirm version, metal stack and capacitor options with the PDK owner before use",
+    }
+
+
+def op_pdk_scan(body):
+    return scan_pdk_tree(body.get("root"))
 
 
 # ---------------- process (PDK) binding ----------------
@@ -1084,6 +1265,7 @@ def op_checkin(body):
         con.close()
         raise ApiError(409, f"conflict: {branch} rev is {head_rev}, expected {base}")
     require(os.path.exists(src), 400, f"workspace file missing: {src}")
+    check_process_requirements(con, project, process, actor, ticket)
     gate = run_gate(con, project, actor, ticket, body, src)
     if gate is not None and not gate.get("pass"):
         con.close()
@@ -1416,6 +1598,11 @@ def op_signoff(body):
                  body.get("decision") or "approved", body.get("note") or "", time.time()))
     audit(con, body.get("actor") or "human", "signoff", f"{body.get('project')}/{body.get('snapshot')}",
           {"decision": body.get("decision"), "note": body.get("note")})
+    decision = body.get("decision") or "approved"
+    notify_event(con, "signoff." + str(decision), body.get("project"), body.get("snapshot"),
+                 f"signoff {decision} on {body.get('project')}/{body.get('snapshot')}",
+                 {"actor": body.get("actor"), "note": body.get("note")})
+    con.commit()
     con.close()
     return {"signoff_id": sid}
 
@@ -1834,8 +2021,13 @@ def op_merge(body):
             404, "source must be a non-main branch")
     plans, skipped, conflicts = _merge_plan(con, project, source, target, strategy)
     if conflicts:
+        paths = [c["path"] for c in conflicts]
+        notify_event(con, "merge.conflict", project, f"{source}->{target}",
+                     "merge conflicts: " + ", ".join(paths),
+                     {"paths": paths, "source": source, "target": target})
+        con.commit()
         con.close()
-        raise ApiError(409, "merge conflicts: " + ", ".join(c["path"] for c in conflicts) +
+        raise ApiError(409, "merge conflicts: " + ", ".join(paths) +
                        " (run merge/preview for 3-way diffs, or pass strategy=source to take source content)")
     merged = []
     for kind, obj, sha, s_rev in plans:
@@ -1882,6 +2074,7 @@ def op_lease_takeover(body):
 ROUTES = {
     ("POST", "/project"): op_project_create,
     ("POST", "/pdk"): op_pdk_register,
+    ("POST", "/pdk/scan"): op_pdk_scan,
     ("GET", "/pdks"): op_pdk_list,
     ("POST", "/process"): op_process_set,
     ("GET", "/process"): op_process_get,
@@ -1930,6 +2123,7 @@ GET_MAP = {
     "/branches": op_branch_list,
     "/libraries": op_library_list,
     "/process": op_process_get,
+    "/notifications": op_notifications,
     "/pdks": op_pdk_list,
     "/generations": op_generations,
     "/verify": op_verify,
@@ -1942,7 +2136,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.11"
+    server_version = "designctl/0.12"
 
     def log_message(self, *a):
         pass

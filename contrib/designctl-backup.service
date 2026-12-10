@@ -1,0 +1,10 @@
+[Unit]
+Description=designctl store backup (consistent + verified)
+After=network.target
+
+[Service]
+Type=oneshot
+Environment=DESIGNCTL_STORE=/mnt/ROCKY9DVD/design-store
+Environment=DESIGNCTL_BACKUP_ROOT=/mnt/ROCKY9DVD/design-store-backups
+Environment=DESIGNCTL_BACKUP_KEEP=48
+ExecStart=/bin/bash /mnt/ROCKY9DVD/projects/designctl/contrib/designctl-backup.sh

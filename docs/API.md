@@ -62,6 +62,18 @@ curl -s -X POST localhost:3091/pdk -H "X-Design-Token: $ADMIN" \
 
 `GET /pdks?name=&version=` lists registered PDKs with a live `integrity` check.
 
+### POST /pdk/scan
+
+Heuristic scan of a PDK tree: proposes routing/cut layers, capacitor candidates and evidence. Confirm the
+results with the PDK owner; the scan is not authority.
+
+```bash
+curl -s -X POST localhost:3091/pdk/scan -H "X-Design-Token: $ADMIN" \
+  -d '{"root":"/home/syc/pdk/tsmc180bcd_gen2"}'
+# {"ok":true,"routing_layers":["M1",...,"M6"],"cut_layers":["VIA1"],
+#  "capacitor_candidates":["mimcap_2fF"],"evidence":[{"file":"tech/tech.lef","line":12,...}]}
+```
+
 ### POST /process / GET /process?project=chip
 
 Set/confirm the project process. **Admin only.** `version` is required; if `pdk_id` (or name+version)
@@ -106,6 +118,29 @@ curl -s -X POST localhost:3091/library -H "X-Design-Token: $T" \
 {"ok":true,"project":"chip","libraries":[
  {"name":"circuit","kind":"circuit","objects":3},
  {"name":"sim","kind":"sim","objects":2}]}
+```
+
+### POST /gate  (process requirements)
+
+A gate may carry `require` fields; check-in fails with `409 process check failed` when the stamped
+process does not match. A gate with `require` and an empty `command` is a pure process guard.
+
+```bash
+curl -s -X POST localhost:3091/gate -H "X-Design-Token: $ADMIN" \
+  -d '{"project":"chip","command":"run_regression.sh",
+       "require":{"version":"v1p6b","process_code":"T18BCD",
+                  "options":{"metal_stack":"1P6M","mim_cap":"MIM_2fF"},
+                  "corners_include":["tt","ff","ss"]}}'
+```
+
+### GET /notifications?project=chip&since=...&limit=100
+
+Notifications for gate failures, process mismatches, merge conflicts and signoffs. If
+`DESIGNCTL_WEBHOOK` is set, each event is POSTed as JSON; `webhook_status` records delivery.
+
+```json
+{"ok":true,"notifications":[{"id":"ntf-...","kind":"merge.conflict","project":"chip",
+ "ref":"f2->main","message":"merge conflicts: amp/netlist.scs","webhook_status":"off"}]}
 ```
 
 ### POST /block

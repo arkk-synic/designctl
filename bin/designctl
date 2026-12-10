@@ -204,6 +204,8 @@ def main():
                         key, vals = spec.split("=", 1)
                         body["options"][key] = [v.strip() for v in vals.split(",")]
                 emit(call("POST", "/pdk", body))
+            elif rest and rest[0] == "scan":
+                emit(call("POST", "/pdk/scan", {"root": rest[1]}))
             elif rest and rest[0] == "list":
                 q = []
                 if arg(rest, "--name"):
@@ -212,7 +214,7 @@ def main():
                     q.append("version=" + arg(rest, "--version"))
                 emit(call("GET", "/pdks" + (("?" + "&".join(q)) if q else "")))
             else:
-                print("usage: designctl pdk register|list ...", file=sys.stderr)
+                print("usage: designctl pdk register|scan|list ...", file=sys.stderr)
                 return 2
         elif cmd == "process":
             if rest and rest[0] == "set":
@@ -313,6 +315,13 @@ def main():
             if len(rest) > 0 and rest[0] not in ("--apply", "--dry-run"):
                 body["project"] = rest[0]
             emit(call("POST", "/gc", body))
+        elif cmd == "notifications":
+            q = [f"limit={arg(rest, '--limit', 100)}"]
+            if arg(rest, "--since"):
+                q.append("since=" + arg(rest, "--since"))
+            if arg(rest, "--project"):
+                q.append("project=" + arg(rest, "--project"))
+            emit(call("GET", "/notifications?" + "&".join(q)))
         elif cmd == "audit":
             emit(call("GET", f"/audit?limit={arg(rest, '--limit', 100)}"))
         elif cmd == "gate":

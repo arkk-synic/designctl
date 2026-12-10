@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.11.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.12.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -40,6 +40,9 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **No-op check-in** | Checking in unchanged content releases the lease and creates no revision |
 | **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
 | **Snapshots** | Immutable `path -> revision` manifests; restore rebuilds the tree and verifies every sha256 |
+| **PDK option scan** | `pdk scan <root>` reads LEF/tech/model files and proposes routing layers, cut layers and capacitor candidates with file:line evidence (confirm before use) |
+| **Process requirements in gates** | A project gate can require process version / process code / options / corners; check-in fails at 409 when the project process does not match |
+| **Scheduled backup & notifications** | `contrib/designctl-backup.{sh,service,timer}`: hourly consistent backup + verify + retention (+ optional mirror); gate failures, process mismatches, merge conflicts and signoffs produce notifications (`GET /notifications`, optional webhook) |
 | **Read-only PDK registry** | PDKs are registered once (admin only) with root, key files (+sha256), version and allowed options (metal stack, MIM cap, ...); designers and agents can only use them |
 | **Project-bound process (PDK)** | Each project binds its own process/PDK (name, version, pdk path, corners); sim revisions and snapshots are stamped with the process they used |
 | **Analog library taxonomy** | Projects can define `circuit` / `tb` / `sim` libraries; objects belong to a library; sim revisions pin the circuit + tb revisions they ran against (`refs`) |
@@ -149,6 +152,50 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## PDK option scan
+
+Before registering a PDK you can scan it for the options that matter:
+
+```bash
+designctl pdk scan /home/syc/pdk/tsmc180bcd_gen2
+# {"routing_layers":["M1",...,"M6"],"cut_layers":["VIA1",...],
+#  "metal_stack_candidates":["M1",...,"M6"],
+#  "capacitor_candidates":["mimcap_2fF","momcap_1fF"],
+#  "evidence":[{"file":"tech/tech.lef","line":12,"text":"LAYER M6"}],
+#  "note":"heuristic scan: confirm version, metal stack and capacitor options with the PDK owner before use"}
+```
+
+The scan is a heuristic: it proposes candidates and points at the evidence; a human/admin confirms the options
+when registering the PDK.
+
+## Process requirements in gates
+
+A project gate can enforce the confirmed process (version, process code, options, corners):
+
+```bash
+designctl gate set chip --command "run_regression.sh" \
+  --require-version v1p6b --require-process-code T18BCD \
+  --require-option metal_stack=1P6M --require-option mim_cap=MIM_2fF \
+  --require-corners tt,ff,ss
+```
+
+Any check-in whose stamped process does not match returns `409 process check failed: ...` and emits a
+notification. `gate set` with only `require` (empty command) is valid: it acts as a pure process guard.
+
+## Scheduled backups and notifications
+
+```bash
+# install the user timer on this host (hourly, keeps 48, verifies every backup)
+systemctl --user enable --now designctl-backup.timer
+
+# notifications (gate failures, process mismatch, merge conflicts, signoffs)
+designctl notifications --project chip --since 1796900000
+```
+
+`DESIGNCTL_WEBHOOK` (optional) receives a JSON POST per event; delivery status is stored with the
+notification. Backup env: `DESIGNCTL_BACKUP_ROOT` (default `/mnt/ROCKY9DVD/design-store-backups`),
+`DESIGNCTL_BACKUP_KEEP` (default 48), `DESIGNCTL_BACKUP_MIRROR` (optional second disk).
 
 ## PDK is a read-only, confirmed input
 
@@ -358,6 +405,8 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/block` | create block |
 | POST | `/checkout` | checkout: `mode=read/write`, `rev=N`, `paths=[...]` batch, `branch` |
 | POST | `/pdk` | register a PDK (admin only; read-only afterwards) |
+| POST | `/pdk/scan` | heuristic scan of a PDK tree for metal/cap options |
+| GET | `/notifications` | recent notifications (gate/process/merge/signoff) |
 | GET | `/pdks` | list registered PDKs with integrity status |
 | POST | `/process` | confirm the project process/PDK binding (admin) |
 | GET | `/process` | read the project process binding |
@@ -440,6 +489,7 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 6. ~~circuit/tb/sim library taxonomy with sim refs~~ (v0.9)
 7. ~~project-bound process (PDK) stamped into revisions and snapshots~~ (v0.10)
 8. ~~read-only PDK registry, option validation, drift detection~~ (v0.11)
+9. ~~PDK option scan, process requirements in gates, scheduled backup + notifications~~ (v0.12)
 4. ~~backup/restore/verify and generation rollback~~ (v0.6)
 5. 3-way diff and merge policies
 6. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)

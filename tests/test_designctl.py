@@ -1230,6 +1230,133 @@ class PdkRegistryTest(unittest.TestCase):
         self.assertTrue(r["ok"], r)
         self.assertFalse(r["process"]["integrity"]["ok"])
 
+class GovernanceOpsTest(unittest.TestCase):
+    """PDK scan, process gate requirements, notifications (signoff/gate/merge)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-gov-")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN="tok", DESIGNCTL_PORT=str(cls.port))
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": "tok"})
+        try:
+            with urllib.request.urlopen(req, timeout=15) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def ws(self, ticket, path):
+        return os.path.join(self.tmp.name, "store", "workspaces", ticket, path)
+
+    def put(self, ticket, path, text):
+        full = self.ws(ticket, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def test_pdk_scan(self):
+        root = os.path.join(self.tmp.name, "pdk_scan")
+        os.makedirs(os.path.join(root, "tech"), exist_ok=True)
+        with open(os.path.join(root, "tech", "tech.lef"), "w") as f:
+            for i in range(1, 7):
+                f.write(f"LAYER M{i}\n  TYPE ROUTING ;\nEND M{i}\n")
+            f.write("LAYER VIA1\n  TYPE CUT ;\nEND VIA1\n")
+        with open(os.path.join(root, "tech", "models.scs"), "w") as f:
+            f.write("subckt mimcap_2fF (PLUS MINUS)\nends mimcap_2fF\n")
+            f.write("subckt momcap_1fF (PLUS MINUS)\nends momcap_1fF\n")
+        r = self.call("POST", "/pdk/scan", {"root": root})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["routing_layers"], ["M1", "M2", "M3", "M4", "M5", "M6"])
+        self.assertIn("VIA1", r["cut_layers"])
+        caps = [c.lower() for c in r["capacitor_candidates"]]
+        self.assertTrue(any("mimcap" in c for c in caps))
+        self.assertTrue(any("momcap" in c for c in caps))
+
+    def test_gate_process_and_notifications(self):
+        self.assertTrue(self.call("POST", "/project", {"name": "gov", "actor": "t"})["ok"])
+        proc = {"name": "tsmc180bcd_gen2", "version": "v1p6b", "process_code": "T18BCD",
+                "options": {"metal_stack": "1P6M", "mim_cap": "MIM_2fF"},
+                "corners": ["tt", "ff", "ss"]}
+        self.assertTrue(self.call("POST", "/process", {"project": "gov", "process": proc})["ok"])
+        r = self.call("POST", "/gate", {"project": "gov", "command": "", "actor": "t",
+                                        "require": {"version": "v1p6b", "process_code": "T18BCD",
+                                                    "options": {"metal_stack": "1P6M"},
+                                                    "corners_include": ["tt", "ff"]}})
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(self.call("POST", "/checkout", {"project": "gov", "path": "amp/a", "actor": "A",
+                                                        "ticket": "T1", "create": True})["ok"])
+        self.put("T1", "amp/a", "v1\n")
+        r = self.call("POST", "/checkin", {"project": "gov", "path": "amp/a", "actor": "A",
+                                           "ticket": "T1", "base_rev": 0, "message": "ok"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["process"]["version"], "v1p6b")
+        # mismatching process is rejected by the gate requirement
+        bad = dict(proc, version="v1p7p2a")
+        self.assertTrue(self.call("POST", "/process", {"project": "gov", "process": bad})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "gov", "path": "amp/a", "actor": "A",
+                                                        "ticket": "T2"})["ok"])
+        self.put("T2", "amp/a", "v2\n")
+        r = self.call("POST", "/checkin", {"project": "gov", "path": "amp/a", "actor": "A",
+                                           "ticket": "T2", "base_rev": 1, "message": "bad"})
+        self.assertEqual(r["http"], 409)
+        self.assertIn("process check failed", r["error"])
+        # signoff notification
+        self.assertTrue(self.call("POST", "/signoff", {"project": "gov", "snapshot": "g1",
+                                                       "actor": "R", "decision": "approved",
+                                                       "note": "ok"})["ok"])
+        ntf = self.call("GET", "/notifications?project=gov")["notifications"]
+        kinds = [n["kind"] for n in ntf]
+        self.assertIn("gate.process_fail", kinds)
+        self.assertTrue(any(k.startswith("signoff.") for k in kinds))
+
+    def test_merge_conflict_notification(self):
+        self.assertTrue(self.call("POST", "/project", {"name": "govm", "actor": "t"})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "govm", "path": "x", "actor": "A",
+                                                        "ticket": "M0", "create": True})["ok"])
+        self.put("M0", "x", "base\n")
+        self.assertTrue(self.call("POST", "/checkin", {"project": "govm", "path": "x", "actor": "A",
+                                                       "ticket": "M0", "base_rev": 0})["ok"])
+        for br in ("b1", "b2"):
+            self.assertTrue(self.call("POST", "/branch", {"project": "govm", "name": br, "actor": "A"})["ok"])
+            self.assertTrue(self.call("POST", "/checkout", {"project": "govm", "path": "x", "actor": "A",
+                                                            "ticket": br, "branch": br})["ok"])
+            self.put(br, "x", f"base\n{br}\n")
+            self.assertTrue(self.call("POST", "/checkin", {"project": "govm", "path": "x", "actor": "A",
+                                                           "ticket": br, "branch": br, "base_rev": 1})["ok"])
+        # main also changes -> merge b2 conflicts
+        self.assertTrue(self.call("POST", "/checkout", {"project": "govm", "path": "x", "actor": "A",
+                                                        "ticket": "M1"})["ok"])
+        self.put("M1", "x", "base\nmain\n")
+        self.assertTrue(self.call("POST", "/checkin", {"project": "govm", "path": "x", "actor": "A",
+                                                       "ticket": "M1", "base_rev": 1})["ok"])
+        r = self.call("POST", "/merge", {"project": "govm", "source": "b2", "target": "main"})
+        self.assertEqual(r["http"], 409)
+        ntf = self.call("GET", "/notifications?project=govm")["notifications"]
+        self.assertTrue(any(n["kind"] == "merge.conflict" for n in ntf))
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

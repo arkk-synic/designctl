@@ -52,6 +52,16 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## Gate process requirements and notifications
+
+- A project gate may require specific process fields (`version`, `process_code`, `options`,
+  `corners_include`). Check-in fails if the project process does not match — do not bypass it; ask an
+  admin to confirm the correct process.
+- Gate failures, process mismatches, merge conflicts and signoffs create notifications
+  (`GET /notifications`). Humans see them; agents should treat unread process/merge conflict events as
+  work to resolve, not to silence.
+- Backups run hourly via `designctl-backup.timer`; restoration remains a human/admin action.
+
 ## PDK is read-only and must be confirmed
 
 - Never modify PDK/model/tech files, and never register or change a PDK — registration and project

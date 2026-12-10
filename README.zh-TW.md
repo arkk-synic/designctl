@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.11.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.12.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -40,6 +40,9 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **未變更 checkin** | 內容相同時釋放租約、不產生新版本 |
 | **樂觀 checkin** | `checkin` 必須帶 `base_rev`；版本已前進就 `409`，不會無聲覆蓋 |
 | **快照** | 不可變的 `path -> revision` manifest；restore 重建目錄並逐一驗證 sha256 |
+| **PDK 選項掃描** | `pdk scan` 從 LEF/tech/model 提出金屬層/切割層/電容候選，附 file:line 證據（使用前需確認） |
+| **Gate 製程要求** | Gate 可要求製程版本/代號/選項/角點；不符的 check-in 回 409 |
+| **定時備份與通知** | `contrib/designctl-backup.*`：每小時、含驗證、保留份數（可鏡像）；gate 失敗/製程不符/合併衝突/簽核會產生通知（`GET /notifications`，可 webhook） |
 | **唯讀 PDK 註冊表** | PDK 由 admin 一次性登錄（root、關鍵檔+sha256、版本、允許選項：金屬層/MIM 電容等）；設計者與代理只能使用 |
 | **專案綁定製程（PDK）** | 每個專案绑定自己的製程/PDK（名稱、版本、路徑、角點）；sim 版本與快照會標記所用製程 |
 | **類比庫分類** | 可定義 `circuit` / `tb` / `sim` 庫；sim 版本以 `refs` 釘住所用的 circuit/tb 版本 |
@@ -141,6 +144,36 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## PDK 選項掃描
+
+註冊前可掃描 PDK，取得重要選項與證據：
+
+```bash
+designctl pdk scan /home/syc/pdk/tsmc180bcd_gen2
+```
+
+回傳金屬層、切割層、電容候選與 file:line 證據（啟發式，註冊時由人確認）。
+
+## Gate 製程要求
+
+```bash
+designctl gate set chip --command "run_regression.sh" \
+  --require-version v1p6b --require-process-code T18BCD \
+  --require-option metal_stack=1P6M --require-option mim_cap=MIM_2fF \
+  --require-corners tt,ff,ss
+```
+
+不符的 check-in 回 `409 process check failed` 並產生通知。只給 `require`（command 空）也可，作為純製程守門。
+
+## 定時備份與通知
+
+```bash
+systemctl --user enable --now designctl-backup.timer
+designctl notifications --project chip --since 1796900000
+```
+
+設定 `DESIGNCTL_WEBHOOK` 時以 JSON POST 通知並記錄配送狀態。備份 env：`DESIGNCTL_BACKUP_ROOT` / `DESIGNCTL_BACKUP_KEEP` / `DESIGNCTL_BACKUP_MIRROR`。
 
 ## PDK 是唯讀、需確認的輸入
 
@@ -301,6 +334,8 @@ $CLI branch close chip feature-x --status merged
 | POST | `/block` | 建立 block |
 | POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` 批量、`branch` |
 | POST | `/pdk` | 登錄 PDK（admin 專用，之後唯讀） |
+| POST | `/pdk/scan` | PDK 目錄啟發式掃描 |
+| GET | `/notifications` | 通知列表（gate/製程/合併/簽核） |
 | GET | `/pdks` | 列出已登錄 PDK 與完整性 |
 | POST | `/process` | 確認/設定專案製程（admin） |
 | GET | `/process` | 讀取專案製程 |
@@ -383,6 +418,7 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 6. ~~circuit/tb/sim 庫分類與 sim refs~~ (v0.9)
 7. ~~專案綁定製程（PDK）標記~~ (v0.10)
 8. ~~唯讀 PDK 註冊表、選項驗證、漂移偵測~~ (v0.11)
+9. ~~PDK 選項掃描、gate 製程要求、定時備份+通知~~ (v0.12)
 4. ~~備份/還原/驗證與代次回滾~~ (v0.6)
 5. 3-way diff 與合併策略
 6. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)
