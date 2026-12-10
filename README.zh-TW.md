@@ -97,7 +97,7 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 1 -m "bias tweak"
 
 # 里程碑：快照 + 驗證式還原
 $CLI snapshot chip exp1 --actor A
-$CLI restore chip exp1
+$CLI restore-snapshot chip exp1
 #   -> {"verified": 1, "mismatches": []}
 
 # 證據 + 人類簽核
@@ -125,7 +125,7 @@ $CLI checkout chip amp/cv/amp_sch --actor A --ticket T1 --create --kind package
 $CLI checkin  chip amp/cv/amp_sch --actor A --ticket T1 --base 0 -m "cellview v1"
 $CLI diff     chip amp/cv/amp_sch --a 1 --b 2
 $CLI snapshot chip cellview-v1 --actor A
-$CLI restore  chip cellview-v1
+$CLI restore-snapshot  chip cellview-v1
 ```
 
 **門檻**是 checkin 前執行的專案命令，必須輸出一行 JSON：`{"pass": true|false, "metrics": {...}}`。結果存為 `gate` 證據；未通過就不會產生新版本。快照晉升可要求「最後一次變更後有通過紀錄」。

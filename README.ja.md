@@ -100,7 +100,7 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 1 -m "bias tweak"
 
 # マイルストーン: スナップショット + 検証付きリストア
 $CLI snapshot chip exp1 --actor A
-$CLI restore chip exp1
+$CLI restore-snapshot chip exp1
 #   -> {"verified": 1, "mismatches": []}
 
 # エビデンス + 人間のサインオフ
@@ -128,7 +128,7 @@ $CLI checkout chip amp/cv/amp_sch --actor A --ticket T1 --create --kind package
 $CLI checkin  chip amp/cv/amp_sch --actor A --ticket T1 --base 0 -m "cellview v1"
 $CLI diff     chip amp/cv/amp_sch --a 1 --b 2
 $CLI snapshot chip cellview-v1 --actor A
-$CLI restore  chip cellview-v1
+$CLI restore-snapshot  chip cellview-v1
 ```
 
 **ゲート**はチェックイン前に実行されるプロジェクトコマンドです。`{"pass": true|false, "metrics": {...}}` の 1 行 JSON を出力する必要があり、結果は `gate` エビデンスとして保存されます。合格しない限り新しいリビジョンは作成されません。スナップショット昇格時に最新の合格を要求できます。

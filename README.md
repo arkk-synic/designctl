@@ -100,7 +100,7 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 1 -m "bias tweak"
 
 # milestone: snapshot + verified restore
 $CLI snapshot chip exp1 --actor A
-$CLI restore chip exp1
+$CLI restore-snapshot chip exp1
 #   -> {"verified": 1, "mismatches": []}
 
 # evidence + human signoff
@@ -131,7 +131,7 @@ $CLI checkout chip amp/cv/amp_sch --actor A --ticket T1 --create --kind package
 $CLI checkin  chip amp/cv/amp_sch --actor A --ticket T1 --base 0 -m "cellview v1"
 $CLI diff     chip amp/cv/amp_sch --a 1 --b 2     # per-member added/removed/changed
 $CLI snapshot chip cellview-v1 --actor A
-$CLI restore  chip cellview-v1                     # verifies every member sha256
+$CLI restore-snapshot  chip cellview-v1                     # verifies every member sha256
 ```
 
 A **gate** is a project command executed before check-in. It must print one JSON line with

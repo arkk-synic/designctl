@@ -461,7 +461,7 @@ HTML page listing recent changes, snapshots and signoffs. Read-only; no token re
 | `designctl status` | `GET /status` |
 | `designctl gc` | `POST /gc` |
 | `designctl gate set/get` | `POST/GET /gate` |
-| `designctl restore` | `POST /restore` |
+| `designctl restore-snapshot` | `POST /restore` |
 | `designctl history` | `GET /history` |
 | `designctl diff` | `GET /diff` |
 | `designctl evidence` | `POST /evidence` |
