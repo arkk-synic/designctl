@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.2.0)**. File-level objects, single node, token auth. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.2.0)**. File and package (multi-file/cellview) objects, project regression gates, single node, token auth. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
