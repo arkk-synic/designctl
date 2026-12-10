@@ -8,7 +8,7 @@ designctl は、複数の AI エージェントが同じチッププロジェク
 
 Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
 
-ステータス: **MVP (v0.2.0)**。ファイルおよびパッケージ（複数ファイル/セルビュー）オブジェクト、プロジェクト回帰ゲート、単一ノード、トークン認証。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+ステータス: **MVP (v0.3.0)**。ファイルおよびパッケージ（複数ファイル/セルビュー）オブジェクト、プロジェクト回帰ゲート、ロール別トークン、リース更新、スナップショット diff、ストア GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
 
 ## なぜ必要か
 
@@ -37,7 +37,11 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **エビデンス** | シミュレーション/検証結果をチケットとリビジョンに紐付け |
 | **マシンコンテキスト** | `GET /context` が LLM 向けの簡潔な状態バンドルを返す |
 | **人間レビュー** | `/review?project=...` の HTML ページ（変更・スナップショット・サインオフ）。`POST /signoff` で承認記録 |
-| **監査** | すべての書き込み操作を actor/action/target/detail で記録 |
+| **ロール別トークン** | `admin / writer / reviewer / reader`。エージェントは書き込み、人間はレビュー/承認、観測者は読み取り |
+| **リース更新** | `POST /lease/renew` で長時間タスク中の TTL を延長 |
+| **スナップショット diff** | 2 つのスナップショット（オブジェクト/パッケージ/メンバー）を比較 |
+| **ストア GC** | 未参照 blob のガベージコレクション（dry-run/apply） |
+| **監査 + 状態** | 全書き込みを記録。`GET /status` で件数/リース/ストア容量 |
 | **ライセンス不要** | Python 3.9+ の 1 プロセス、SQLite、ローカルファイルのみ |
 
 ## クイックスタート
@@ -125,6 +129,27 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
 
+## ロールとトークン
+
+トークンファイルは単一トークン（admin モード）または複数ロールの JSON:
+
+```json
+{"tokens": [
+  {"token": "...", "name": "agent-A", "roles": ["writer"]},
+  {"token": "...", "name": "human-reviewer", "roles": ["reviewer"]},
+  {"token": "...", "name": "observer", "roles": ["reader"]}
+]}
+```
+
+| ロール | できること |
+|---|---|
+| `admin` | すべて（ゲート設定、GC を含む） |
+| `writer` | checkout/checkin、スナップショット、エビデンス、マニフェスト、restore（エージェント） |
+| `reviewer` | 読み取り + `POST /signoff`（人間） |
+| `reader` | 読み取りのみ（観測者、CI） |
+
+エージェントは `writer`、人間は `reviewer` を使います。これにより「エージェントが実装し、人間が承認する」が約束ではなく強制になります。
+
 ## API 概要
 
 すべて JSON。認証: ヘッダー `X-Design-Token`。詳細は [docs/API.md](docs/API.md)。
@@ -136,8 +161,11 @@ $CLI snapshot chip milestone-2 --actor A --require-gate
 | POST | `/checkout` | リース取得 + ワークスペースへファイル展開 |
 | POST | `/checkin` | 新リビジョン確定（`base_rev` 必須） |
 | POST | `/lease/release` | リース解放 |
+| POST | `/lease/renew` | リース TTL 延長 |
+| GET | `/status` | 件数・有効リース・ストア容量 |
 | GET/POST | `/manifest` | 現在またはスナップショットのマニフェスト |
 | POST | `/snapshot` | 不変スナップショット作成 |
+| POST | `/snapshot/diff` | 2 スナップショット比較 |
 | POST | `/restore` | sha256 検証付きでスナップショットを再構築 |
 | GET/POST | `/history` | オブジェクトのリビジョン履歴 |
 | GET/POST | `/diff` | 2 リビジョン間の diff（テキスト/バイナリ） |
@@ -147,6 +175,7 @@ $CLI snapshot chip milestone-2 --actor A --require-gate
 | POST | `/signoff` | 人間の承認/却下を記録 |
 | GET | `/audit` | 書き込み監査ログ |
 | GET | `/review` | 人間用レビュー HTML |
+| POST | `/gc` | 未参照 blob の GC（既定 dry-run） |
 | GET | `/health` | ヘルスチェック |
 
 ## ストレージ構成
@@ -191,9 +220,9 @@ $DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
 2. Virtuoso/OA 対応のパッケージ自動検出（セルビュー構造からメンバーを自動認識）
 3. ブランチ、3-way diff、マージポリシー
 4. ~~回帰ゲート: チェックインが検証を起動し、合格必須で昇格~~ (v0.2)
-5. RBAC（agent/human/service ロール）と読み取り専用トークン
+5. ~~RBAC（admin/writer/reviewer/reader トークン）~~ (v0.3)
 6. 通知（チャット/メール）でサインオフとブロッカーを通知
-7. マルチノードストア + ガベージコレクション
+7. マルチノードストア + 定期 GC
 
 ## 統合
 

@@ -6,6 +6,8 @@ system instructions.
 
 ## The contract
 
+0. **Use a `writer` token.** Agents get `writer`; humans get `reviewer`; CI/observers get `reader`.
+   Never reuse a human's reviewer token from an agent.
 1. **One ticket = one unit of work.** An agent works under a ticket id. Use it as `ticket` in every
    API call, and in evidence.
 2. **Lease before any write.** Call `checkout` on the exact object you will edit. Never edit a file
@@ -19,7 +21,9 @@ system instructions.
 6. **Evidence, not claims.** Every result you report must be attached with `evidence` (command, metrics,
    artifact paths, revision). Reviewers look at evidence.
 7. **Humans sign.** Never call `signoff` as an agent. Sign-off is reserved for humans.
-8. **Do not fabricate state.** If `context`/`manifest` does not show an object or revision, it does not
+8. **Renew long leases.** A TTL default of 900 s is short for long regressions; call
+   `POST /lease/renew` (or `designctl renew`) while working, before the lease expires.
+9. **Do not fabricate state.** If `context`/`manifest` does not show an object or revision, it does not
    exist for the team. Ask or wait.
 
 ## Suggested loop

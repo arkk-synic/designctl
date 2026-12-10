@@ -245,9 +245,112 @@ class DesignctlTest(unittest.TestCase):
         self.assertTrue(r["ok"], r)
 
 
+class RoleAndOpsTest(unittest.TestCase):
+    """Roles, lease renewal, snapshot diff and GC with a JSON token file."""
+
+    TOKENS = {
+        "tokens": [
+            {"token": "adm", "name": "human-admin", "roles": ["admin"]},
+            {"token": "wr", "name": "agent-A", "roles": ["writer"]},
+            {"token": "rev", "name": "human-reviewer", "roles": ["reviewer"]},
+            {"token": "rd", "name": "observer", "roles": ["reader"]},
+        ]
+    }
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-roles-")
+        token_file = os.path.join(cls.tmp.name, "tokens.json")
+        with open(token_file, "w") as f:
+            json.dump(cls.TOKENS, f)
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN_FILE=token_file, DESIGNCTL_PORT=str(cls.port))
+        cls.env.pop("DESIGNCTL_TOKEN", None)
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        headers = {"Content-Type": "application/json"}
+        if token:
+            headers["X-Design-Token"] = token
+        req = urllib.request.Request(self.url + path, data=data, method=method, headers=headers)
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def test_roles(self):
+        self.assertEqual(self.call(None, "GET", "/status").get("http"), 401)
+        self.assertTrue(self.call("rd", "GET", "/status")["ok"])
+        r = self.call("rd", "POST", "/project", {"name": "p", "actor": "x"})
+        self.assertEqual(r["http"], 403)
+        self.assertTrue(self.call("adm", "POST", "/project", {"name": "p", "actor": "x"})["ok"])
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "p", "path": "a.scs", "actor": "A",
+                                                              "ticket": "T1", "create": True})["ok"])
+        self.assertEqual(self.call("rd", "POST", "/checkout", {"project": "p", "path": "a.scs", "actor": "B",
+                                                               "ticket": "T2"})["http"], 403)
+        self.assertEqual(self.call("wr", "POST", "/signoff", {"project": "p", "snapshot": "s",
+                                                              "actor": "A", "decision": "approved"})["http"], 403)
+        self.assertTrue(self.call("rev", "POST", "/signoff", {"project": "p", "snapshot": "s",
+                                                              "actor": "human", "decision": "approved"})["ok"])
+        self.assertEqual(self.call("wr", "POST", "/gate", {"project": "p", "command": "true"})["http"], 403)
+        self.assertTrue(self.call("adm", "POST", "/gate", {"project": "p", "command": "true"})["ok"])
+
+    def test_renew_diff_gc(self):
+        self.assertTrue(self.call("adm", "POST", "/project", {"name": "ops", "actor": "x"})["ok"])
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "ops", "path": "n.scs", "actor": "A",
+                                                              "ticket": "T1", "create": True})["ok"])
+        wf = os.path.join(self.tmp.name, "store", "workspaces", "T1", "n.scs")
+        os.makedirs(os.path.dirname(wf), exist_ok=True)
+        with open(wf, "w") as f:
+            f.write("v1\n")
+        self.assertTrue(self.call("wr", "POST", "/checkin", {"project": "ops", "path": "n.scs", "actor": "A",
+                                                             "ticket": "T1", "base_rev": 0})["ok"])
+        # renew lease
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "ops", "path": "n.scs",
+                                                              "actor": "A", "ticket": "T1"})["ok"])
+        r = self.call("wr", "POST", "/lease/renew", {"project": "ops", "path": "n.scs", "actor": "A",
+                                                     "ticket": "T1", "ttl": 60})
+        self.assertTrue(r["ok"])
+        self.assertIn("lease_expires_at", r)
+        r = self.call("wr", "POST", "/lease/renew", {"project": "ops", "path": "n.scs", "actor": "B",
+                                                     "ticket": "T2"})
+        self.assertEqual(r["http"], 409)
+        # snapshots + diff
+        self.assertTrue(self.call("wr", "POST", "/snapshot", {"project": "ops", "name": "s1", "actor": "A"})["ok"])
+        with open(wf, "a") as f:
+            f.write("v2\n")
+        self.assertTrue(self.call("wr", "POST", "/checkin", {"project": "ops", "path": "n.scs", "actor": "A",
+                                                             "ticket": "T1", "base_rev": 1})["ok"])
+        self.assertTrue(self.call("wr", "POST", "/snapshot", {"project": "ops", "name": "s2", "actor": "A"})["ok"])
+        d = self.call("rd", "POST", "/snapshot/diff", {"project": "ops", "a": "s1", "b": "s2"})
+        self.assertTrue(d["ok"])
+        self.assertIn("n.scs", d["changed"])
+        # gc dry run
+        g = self.call("adm", "POST", "/gc", {"dry_run": True})
+        self.assertTrue(g["ok"])
+        self.assertGreaterEqual(g["referenced_blobs"], 2)
+        self.assertEqual(g["garbage_blobs"], 0)
+        self.assertEqual(self.call("wr", "POST", "/gc", {"dry_run": True})["http"], 403)
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
-
-
-class PackageGateTest(DesignctlTest.__base__ if False else object):
-    pass

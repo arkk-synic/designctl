@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.2.0)**。檔案與套件（多檔案/cellview）物件、專案回歸門檻、單節點、token 認證。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.3.0)**。檔案與套件（多檔案/cellview）物件、專案回歸門檻、角色化 token、租約續期、快照 diff、儲存 GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -37,7 +37,11 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **證據** | 把模擬/驗證結果掛到 ticket 與版本上 |
 | **機器上下文** | `GET /context` 回傳精簡狀態包（物件、租約、快照、證據）給 LLM |
 | **人類審查** | `/review?project=...` HTML 頁面：變更、快照、簽核；`POST /signoff` 記錄核准 |
-| **稽核** | 所有寫入操作記錄 actor/action/target/detail |
+| **角色化 token** | `admin / writer / reviewer / reader`；代理寫入、人類審查/簽核、觀察者唯讀 |
+| **租約續期** | `POST /lease/renew` 讓長時間任務延長 TTL |
+| **快照 diff** | 比較兩個快照（物件/套件/成員）的差異 |
+| **儲存 GC** | 未被引用的 blob 回收（dry-run/apply） |
+| **稽核 + 狀態** | 所有寫入記錄；`GET /status` 回報數量/租約/容量 |
 | **無授權、無守護進程動物園** | 一個 Python 3.9+ 進程、SQLite、本地檔案；筆電可跑 |
 
 ## 快速開始
@@ -125,6 +129,27 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
 
+## 角色與 token
+
+token 檔案可以是單一 token（admin 模式）或多角色的 JSON：
+
+```json
+{"tokens": [
+  {"token": "...", "name": "agent-A", "roles": ["writer"]},
+  {"token": "...", "name": "human-reviewer", "roles": ["reviewer"]},
+  {"token": "...", "name": "observer", "roles": ["reader"]}
+]}
+```
+
+| 角色 | 能力 |
+|---|---|
+| `admin` | 全部（含門檻設定、GC） |
+| `writer` | checkout/checkin、快照、證據、manifest、restore（代理） |
+| `reviewer` | 讀取 + `POST /signoff`（人類） |
+| `reader` | 唯讀（觀察者、CI） |
+
+代理用 `writer`，人類用 `reviewer`，讓「代理實作、人類簽核」從承諾變成強制。
+
 ## API 概覽
 
 全部 JSON；認證標頭 `X-Design-Token`。完整參考：[docs/API.md](docs/API.md)。
@@ -136,8 +161,11 @@ $CLI snapshot chip milestone-2 --actor A --require-gate
 | POST | `/checkout` | 取得租約 + 把檔案展開到工作區 |
 | POST | `/checkin` | 提交新版本（必須帶 `base_rev`） |
 | POST | `/lease/release` | 釋放租約 |
+| POST | `/lease/renew` | 延長租約 TTL |
+| GET | `/status` | 數量/活躍租約/儲存容量 |
 | GET/POST | `/manifest` | 目前或快照 manifest |
 | POST | `/snapshot` | 建立不可變快照 |
+| POST | `/snapshot/diff` | 比較兩個快照 |
 | POST | `/restore` | 依快照重建並驗證 sha256 |
 | GET/POST | `/history` | 物件版本歷史 |
 | GET/POST | `/diff` | 兩版本 diff（文字/二進位） |
@@ -147,6 +175,7 @@ $CLI snapshot chip milestone-2 --actor A --require-gate
 | POST | `/signoff` | 記錄人類核准/駁回 |
 | GET | `/audit` | 寫入稽核軌跡 |
 | GET | `/review` | 人類審查 HTML |
+| POST | `/gc` | 未被引用 blob 回收（預設 dry-run） |
 | GET | `/health` | 健康檢查 |
 
 ## 儲存結構
@@ -191,9 +220,9 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 2. Virtuoso/OA 感知的套件自動辨識（依 cellview 結構自動找成員）
 3. 分支、3-way diff、合併策略
 4. ~~回歸門檻：checkin 觸發驗證，通過才能晉升~~ (v0.2)
-5. RBAC（agent/human/service 角色）與唯讀 token
+5. ~~RBAC（admin/writer/reviewer/reader token）~~ (v0.3)
 6. 通知（聊天/郵件）用於簽核與阻塞
-7. 多節點儲存 + 垃圾回收
+7. 多節點儲存 + 定期 GC
 
 ## 整合
 

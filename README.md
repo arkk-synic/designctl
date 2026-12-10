@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.2.0)**. File and package (multi-file/cellview) objects, project regression gates, single node, token auth. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.3.0)**. File and package (multi-file/cellview) objects, project regression gates, role-based tokens, lease renewal, snapshot diff, store GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -37,7 +37,11 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **Evidence** | Attach simulation/verification results to a ticket and a revision |
 | **Machine context** | `GET /context` returns a compact state bundle for an LLM (objects, leases, snapshots, evidence) |
 | **Human review** | `/review?project=...` HTML page: changes, snapshots, signoffs; `POST /signoff` records approval |
-| **Audit** | Every write operation is recorded: actor, action, target, detail |
+| **Role-based tokens** | `admin / writer / reviewer / reader` tokens; agents write, humans review/sign, observers read |
+| **Lease renewal** | `POST /lease/renew` extends a TTL while a long agent task is still running |
+| **Snapshot diff** | Compare two snapshots (objects, packages, members) to see what a milestone changed |
+| **Store GC** | Dry-run/apply garbage collection for unreferenced blobs |
+| **Audit + status** | Every write is recorded; `GET /status` reports counts, leases and store size |
 | **No license, no daemon zoo** | One Python 3.9+ process, SQLite, local files; runs on a laptop |
 
 ## Quickstart
@@ -130,6 +134,27 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
 
+## Roles and tokens
+
+A token file may be a single plain token (admin mode) or JSON with several roles:
+
+```json
+{"tokens": [
+  {"token": "...", "name": "agent-A", "roles": ["writer"]},
+  {"token": "...", "name": "human-reviewer", "roles": ["reviewer"]},
+  {"token": "...", "name": "observer", "roles": ["reader"]}
+]}
+```
+
+| Role | Can |
+|---|---|
+| `admin` | everything, including gate config and GC |
+| `writer` | checkout/checkin, snapshots, evidence, manifests, restore (agents) |
+| `reviewer` | read + `POST /signoff` (humans) |
+| `reader` | read-only (observers, CI) |
+
+Agents should use a `writer` token; humans a `reviewer` token. That separation is what makes "agents implement, humans sign" enforceable instead of a promise.
+
 ## API overview
 
 All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API.md](docs/API.md).
@@ -141,8 +166,11 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/checkout` | acquire lease + materialize workspace file |
 | POST | `/checkin` | commit a new revision (`base_rev` required) |
 | POST | `/lease/release` | drop a lease |
+| POST | `/lease/renew` | extend a lease TTL |
+| GET | `/status` | counts, active leases, store size |
 | GET/POST | `/manifest` | current or snapshot manifest |
 | POST | `/snapshot` | create immutable snapshot |
+| POST | `/snapshot/diff` | compare two snapshots |
 | POST | `/restore` | rebuild snapshot with sha256 verification |
 | GET/POST | `/history` | revision history of an object |
 | GET/POST | `/diff` | text/binary diff between two revisions |
@@ -152,6 +180,7 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/signoff` | record a human approval/rejection |
 | GET | `/audit` | write-operation audit trail |
 | GET | `/review` | human review HTML page |
+| POST | `/gc` | unreferenced-blob garbage collection (dry-run by default) |
 | GET | `/health` | liveness |
 
 ## Storage layout
@@ -196,9 +225,9 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 2. Virtuoso/OA-aware package detection (automatic member discovery from cellview structure)
 3. branches, 3-way diff, merge policies
 4. ~~regression gate: check-in triggers verification, pass required to promote~~ (v0.2)
-5. RBAC (agent/human/service roles) and read-only tokens
+5. ~~RBAC (admin/writer/reviewer/reader tokens)~~ (v0.3)
 6. notifications (chat/email) for signoff and blockers
-7. multi-node store + garbage collection
+7. multi-node store + scheduled GC
 
 ## Integrations
 

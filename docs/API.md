@@ -4,12 +4,32 @@ Base URL: `http://127.0.0.1:3091` (configurable with `DESIGNCTL_HOST` / `DESIGNC
 All requests/responses are JSON. Authentication: header `X-Design-Token: <token>`.
 The token is created at `~/.config/designctl/token` on first start (override with `DESIGNCTL_TOKEN` / `DESIGNCTL_TOKEN_FILE`).
 
+A token file may be a single plain token (= admin mode) or JSON with roles:
+
+```json
+{"tokens": [
+  {"token": "...", "name": "agent-A", "roles": ["writer"]},
+  {"token": "...", "name": "human-reviewer", "roles": ["reviewer"]},
+  {"token": "...", "name": "observer", "roles": ["reader"]}
+]}
+```
+
+| Role | Permissions |
+|---|---|
+| `admin` | everything (project/block, gate config, GC, signoff) |
+| `writer` | checkout/checkin, lease, snapshot, evidence, restore (agents) |
+| `reviewer` | read-only + `POST /signoff` (humans) |
+| `reader` | read-only GET endpoints (observers, CI) |
+
+Missing/invalid token → `401`; valid token without the required role → `403`.
+
 Responses are `{"ok": true, ...}` on success. Errors are `{"ok": false, "error": "..."}` with HTTP status:
 
 | Status | Meaning |
 |---|---|
 | 400 | invalid input / missing field / bad JSON |
 | 401 | missing or wrong token |
+| 403 | token lacks the required role |
 | 404 | unknown object/project/snapshot/route |
 | 409 | lease conflict, stale base revision, or no active lease |
 | 413 | request body > 1 MB (files go through the workspace, not HTTP) |
@@ -97,6 +117,16 @@ curl -s "localhost:3091/gate?project=chip" -H "X-Design-Token: $T"
 Environment available to the command: `DESIGNCTL_PROJECT`, `DESIGNCTL_ACTOR`,
 `DESIGNCTL_TICKET`, `DESIGNCTL_WORKSPACE`. Every run is stored as `gate` evidence
 (stdout/stderr/return code/result/duration).
+
+### POST /lease/renew
+
+Extends an active lease (useful for long simulation/regression runs). Same identity as checkout
+(`actor` + `ticket`) or `409`.
+
+```bash
+curl -s -X POST localhost:3091/lease/renew -H "X-Design-Token: $T" \
+  -d '{"project":"chip","path":"amp/netlist.scs","actor":"A","ticket":"T1","ttl":1800}'
+```
 
 ### POST /lease/release
 
@@ -216,6 +246,34 @@ curl -s -X POST localhost:3091/signoff -H "X-Design-Token: $T" \
 Snapshot promotion gate: `{"require_gate": true}` refuses the snapshot unless a passing gate evidence
 exists with a timestamp at or after the latest revision in the project.
 
+### GET /status
+
+```json
+{"ok":true,"counts":{"projects":1,"blocks":1,"objects":3,"revisions":7,"snapshots":2,
+ "evidence":4,"signoffs":1,"gates":1},"active_leases":0,"store_bytes":12345,"blob_files":9}
+```
+
+### POST /snapshot/diff
+
+Compare two snapshots to see what a milestone changed (object level; package members expanded).
+
+```bash
+curl -s -X POST localhost:3091/snapshot/diff -H "X-Design-Token: $T" \
+  -d '{"project":"chip","a":"exp1","b":"exp2"}'
+# {"ok":true,"added":[...],"removed":[...],"changed":["amp/netlist.scs"],
+#  "package_changes":[{"path":"amp/cv/amp_sch","added":["layout.oa"],"removed":[],"changed":["netlist.scs"]}]}
+```
+
+### POST /gc
+
+Garbage-collect blobs not referenced by any revision/package manifest. Dry-run by default;
+`{"dry_run": false}` deletes. Admin role required.
+
+```bash
+curl -s -X POST localhost:3091/gc -H "X-Design-Token: $T" -d '{"dry_run": true}'
+# {"ok":true,"dry_run":true,"referenced_blobs":9,"garbage_blobs":0,"garbage_bytes":0,"removed":0}
+```
+
 ### GET /review?project=chip
 
 HTML page listing recent changes, snapshots and signoffs. Read-only; no token required on localhost
@@ -244,6 +302,10 @@ HTML page listing recent changes, snapshots and signoffs. Read-only; no token re
 | `designctl release` | `POST /lease/release` |
 | `designctl manifest` | `GET /manifest` |
 | `designctl snapshot` | `POST /snapshot` |
+| `designctl snapshot-diff` | `POST /snapshot/diff` |
+| `designctl renew` | `POST /lease/renew` |
+| `designctl status` | `GET /status` |
+| `designctl gc` | `POST /gc` |
 | `designctl gate set/get` | `POST/GET /gate` |
 | `designctl restore` | `POST /restore` |
 | `designctl history` | `GET /history` |

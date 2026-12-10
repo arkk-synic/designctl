@@ -57,14 +57,67 @@ CREATE TABLE IF NOT EXISTS gates(project TEXT PRIMARY KEY, command TEXT, enabled
 """
 
 
-def token():
+def _load_tokens():
+    """Return {token: set(roles)}. Single-token file/env means an admin token.
+
+    Token file may be plain text (one token = admin) or JSON:
+    {"tokens": [{"token": "...", "name": "agent-A", "roles": ["writer"]}, ...]}
+    Roles: admin | writer | reviewer | reader (see ROLE_RULES).
+    """
     inline = os.environ.get("DESIGNCTL_TOKEN")
-    if inline:
-        return inline.strip()
+    raw = ""
     try:
-        return open(TOKEN_FILE, encoding="utf-8").read().strip()
+        raw = open(TOKEN_FILE, encoding="utf-8").read().strip()
     except OSError:
-        return ""
+        raw = ""
+    if raw.startswith("{"):
+        try:
+            data = json.loads(raw)
+            out = {}
+            for item in data.get("tokens", []):
+                out[item["token"]] = set(item.get("roles") or ["writer"])
+            if out:
+                return out
+        except (json.JSONDecodeError, KeyError):
+            pass
+    token = (inline or raw).strip()
+    return {token: {"admin"}} if token else {}
+
+
+TOKENS = _load_tokens()
+ROLE_RULES = {
+    # path: allowed roles for writes (GET always allows any authenticated role)
+    "/project": {"admin", "writer"},
+    "/block": {"admin", "writer"},
+    "/checkout": {"admin", "writer"},
+    "/checkin": {"admin", "writer"},
+    "/lease/release": {"admin", "writer"},
+    "/lease/renew": {"admin", "writer"},
+    "/snapshot": {"admin", "writer"},
+    "/restore": {"admin", "writer"},
+    "/evidence": {"admin", "writer"},
+    "/diff": {"reader"},
+    "/history": {"reader"},
+    "/manifest": {"reader"},
+    "/changes": {"reader"},
+    "/context": {"reader"},
+    "/gate": {"admin"},
+    "/signoff": {"admin", "reviewer"},
+    "/gc": {"admin"},
+    "/status": {"reader"},
+    "/snapshot/diff": {"reader"},
+}
+
+
+def roles_for(header_value):
+    """Resolve a request token to a role set, or None when unauthorized."""
+    if not TOKENS:
+        return {"admin"}
+    tok = header_value or ""
+    for known, roles in TOKENS.items():
+        if known and hmac.compare_digest(tok, known):
+            return roles
+    return None
 
 
 def db():
@@ -117,6 +170,17 @@ def blob_put(path):
 
 def blob_get(sha):
     return os.path.join(BLOBS, sha[:2], sha)
+
+
+def sha256_file(path):
+    h = hashlib.sha256()
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+    return h.hexdigest()
 
 
 PKG_FORMAT = "designctl-package-v1"
@@ -514,7 +578,7 @@ def op_restore(body):
                 if not os.path.exists(f):
                     mismatches.append({"path": path + "/" + rel, "error": "missing"})
                     continue
-                h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+                h = sha256_file(f)
                 if h == m["sha256"]:
                     verified += 1
                 else:
@@ -526,7 +590,7 @@ def op_restore(body):
             mismatches.append({"path": path, "error": "blob missing"})
             continue
         shutil.copyfile(src, out)
-        h = hashlib.sha256(open(out, "rb").read()).hexdigest()
+        h = sha256_file(out)
         if h == meta["sha256"]:
             verified += 1
         else:
@@ -667,6 +731,131 @@ def op_context(body):
             "hint": "acquire lease before editing; checkin with base_rev; attach evidence; snapshot at milestones"}
 
 
+def op_lease_renew(body):
+    project = body["project"]
+    path = body["path"]
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    ttl = int(body.get("ttl") or 900)
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    lease = active_lease(con, obj["id"])
+    require(lease is not None, 409, "no active lease")
+    require(lease["holder"] == actor and lease["ticket"] == ticket, 409, "lease held by someone else")
+    con.execute("UPDATE leases SET expires_at=? WHERE object_id=?", (time.time() + ttl, obj["id"]))
+    audit(con, actor, "lease.renew", f"{project}:{path}", {"ttl": ttl})
+    con.close()
+    return {"object": path, "lease_expires_at": round(time.time() + ttl, 1)}
+
+
+def op_status(body):
+    con = db()
+    counts = {}
+    for table in ("projects", "blocks", "objects", "revisions", "snapshots", "evidence", "signoffs", "gates"):
+        counts[table] = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+    leases = con.execute("SELECT count(*) FROM leases WHERE expires_at>?", (time.time(),)).fetchone()[0]
+    con.close()
+    size = 0
+    files = 0
+    if os.path.isdir(BLOBS):
+        for dp, _, fns in os.walk(BLOBS):
+            for fn in fns:
+                try:
+                    size += os.path.getsize(os.path.join(dp, fn))
+                    files += 1
+                except OSError:
+                    pass
+    return {"counts": counts, "active_leases": leases, "store_bytes": size, "blob_files": files}
+
+
+def op_snapshot_diff(body):
+    project = body["project"]
+    a, b = body.get("a"), body.get("b")
+    con = db()
+    sa = con.execute("SELECT manifest FROM snapshots WHERE project=? AND name=?", (project, a)).fetchone()
+    sb = con.execute("SELECT manifest FROM snapshots WHERE project=? AND name=?", (project, b)).fetchone()
+    con.close()
+    require(sa is not None, 404, f"snapshot {a} not found")
+    require(sb is not None, 404, f"snapshot {b} not found")
+    ma, mb = json.loads(sa["manifest"]), json.loads(sb["manifest"])
+    added = sorted(set(mb) - set(ma))
+    removed = sorted(set(ma) - set(mb))
+    changed = []
+    member_changes = []
+    for path in sorted(set(ma) & set(mb)):
+        ea, eb = ma[path], mb[path]
+        if ea.get("sha256") != eb.get("sha256"):
+            changed.append(path)
+            if ea.get("kind") == "package" and eb.get("kind") == "package" and ea.get("sha256") and eb.get("sha256"):
+                try:
+                    pm_a = package_load(ea["sha256"])
+                    pm_b = package_load(eb["sha256"])
+                    member_changes.append({
+                        "path": path,
+                        "added": sorted(set(pm_b) - set(pm_a)),
+                        "removed": sorted(set(pm_a) - set(pm_b)),
+                        "changed": sorted(k for k in set(pm_a) & set(pm_b) if pm_a[k]["sha256"] != pm_b[k]["sha256"]),
+                    })
+                except ApiError:
+                    pass
+    return {"project": project, "a": a, "b": b, "added": added, "removed": removed,
+            "changed": changed, "package_changes": member_changes}
+
+
+def op_gc(body):
+    dry_run = body.get("dry_run", True)
+    project = body.get("project")
+    con = db()
+    if project:
+        rows = con.execute("""SELECT r.sha, o.kind FROM revisions r JOIN objects o ON o.id=r.object_id WHERE o.project=?""",
+                           (project,)).fetchall()
+    else:
+        rows = con.execute("SELECT r.sha, o.kind FROM revisions r JOIN objects o ON o.id=r.object_id").fetchall()
+    referenced = set()
+    for sha, kind in rows:
+        if not sha:
+            continue
+        referenced.add(sha)
+        if kind == "package":
+            try:
+                for meta in package_load(sha).values():
+                    referenced.add(meta["sha256"])
+            except ApiError:
+                pass
+    con.close()
+    garbage = []
+    total = 0
+    if os.path.isdir(BLOBS):
+        for dp, _, fns in os.walk(BLOBS):
+            for fn in fns:
+                full = os.path.join(dp, fn)
+                if fn in referenced:
+                    continue
+                try:
+                    total += os.path.getsize(full)
+                except OSError:
+                    pass
+                garbage.append(full)
+    removed = 0
+    if not dry_run:
+        for full in garbage:
+            try:
+                os.unlink(full)
+                removed += 1
+            except OSError:
+                pass
+        for dp, dns, fns in os.walk(BLOBS, topdown=False):
+            if dp != BLOBS and not os.listdir(dp):
+                try:
+                    os.rmdir(dp)
+                except OSError:
+                    pass
+    return {"dry_run": bool(dry_run), "referenced_blobs": len(referenced),
+            "garbage_blobs": len(garbage), "garbage_bytes": total, "removed": removed,
+            "project": project or "ALL"}
+
+
 ROUTES = {
     ("POST", "/project"): op_project_create,
     ("POST", "/block"): op_block_create,
@@ -686,11 +875,16 @@ ROUTES = {
     ("GET", "/audit"): op_audit_list,
     ("POST", "/gate"): op_gate_set,
     ("GET", "/gate"): op_gate_get,
+    ("POST", "/lease/renew"): op_lease_renew,
+    ("GET", "/status"): op_status,
+    ("POST", "/snapshot/diff"): op_snapshot_diff,
+    ("POST", "/gc"): op_gc,
 }
 
 GET_MAP = {
     "/audit": op_audit_list,
     "/gate": op_gate_get,
+    "/status": op_status,
     "/manifest": op_manifest,
     "/history": op_history,
     "/diff": op_diff,
@@ -700,7 +894,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.2"
+    server_version = "designctl/0.3"
 
     def log_message(self, *a):
         pass
@@ -713,15 +907,15 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b)
 
-    def _auth(self):
-        t = token()
-        if not t:
-            return True
-        got = self.headers.get("X-Design-Token") or ""
-        if hmac.compare_digest(got, t):
-            return True
-        self._send(401, {"ok": False, "error": "unauthorized"})
-        return False
+    def _auth(self, need=None):
+        roles = roles_for(self.headers.get("X-Design-Token"))
+        if roles is None:
+            self._send(401, {"ok": False, "error": "unauthorized"})
+            return False
+        if need and not (roles & need):
+            self._send(403, {"ok": False, "error": f"role required: {sorted(need)}"})
+            return False
+        return True
 
     def do_GET(self):
         u = urlparse(self.path)
@@ -751,7 +945,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def do_POST(self):
         u = urlparse(self.path)
-        if not self._auth():
+        if not self._auth(ROLE_RULES.get(u.path, {"admin"})):
             return
         n = int(self.headers.get("Content-Length") or 0)
         if n < 0 or n > MAX_BODY:

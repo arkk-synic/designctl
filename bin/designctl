@@ -84,6 +84,9 @@ def main():
             emit(call("POST", "/checkin", body))
         elif cmd == "release":
             emit(call("POST", "/lease/release", {"project": rest[0], "path": rest[1], "actor": actor}))
+        elif cmd == "renew":
+            emit(call("POST", "/lease/renew", {"project": rest[0], "path": rest[1], "actor": actor,
+                                                "ticket": ticket, "ttl": int(arg(rest, "--ttl", 900))}))
         elif cmd == "manifest":
             extra = "&expand=1" if "--expand" in rest else ""
             emit(call("GET", f"/manifest?project={rest[0]}" + (f"&snapshot={arg(rest, '--snapshot')}" if arg(rest, "--snapshot") else "") + extra))
@@ -104,6 +107,15 @@ def main():
             emit(call("GET", f"/changes?project={rest[0]}"))
         elif cmd == "context":
             emit(call("GET", f"/context?project={rest[0]}"))
+        elif cmd == "status":
+            emit(call("GET", "/status"))
+        elif cmd == "snapshot-diff":
+            emit(call("POST", "/snapshot/diff", {"project": rest[0], "a": rest[1], "b": rest[2]}))
+        elif cmd == "gc":
+            body = {"dry_run": "--apply" not in rest}
+            if len(rest) > 0 and rest[0] not in ("--apply", "--dry-run"):
+                body["project"] = rest[0]
+            emit(call("POST", "/gc", body))
         elif cmd == "audit":
             emit(call("GET", f"/audit?limit={arg(rest, '--limit', 100)}"))
         elif cmd == "gate":
