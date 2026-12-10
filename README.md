@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.9.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.10.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -40,6 +40,7 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **No-op check-in** | Checking in unchanged content releases the lease and creates no revision |
 | **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
 | **Snapshots** | Immutable `path -> revision` manifests; restore rebuilds the tree and verifies every sha256 |
+| **Project-bound process (PDK)** | Each project binds its own process/PDK (name, version, pdk path, corners); sim revisions and snapshots are stamped with the process they used |
 | **Analog library taxonomy** | Projects can define `circuit` / `tb` / `sim` libraries; objects belong to a library; sim revisions pin the circuit + tb revisions they ran against (`refs`) |
 | **Change notes (Markdown)** | Every revision can carry a Markdown note: problem, requirement, change, why, verification; queryable per revision and shown in the review page |
 | **Evidence** | Attach simulation/verification results to a ticket and a revision |
@@ -147,6 +148,26 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## Project-bound process (PDK)
+
+A process is **per project**, not global: `proj_a` can use `tsmc180bcd_gen2`, `proj_b` a different PDK or
+a different version of the same PDK. The binding is a project attribute; every sim revision and every
+snapshot carries the process that was in effect.
+
+```bash
+designctl process set chip --name tsmc180bcd_gen2 --version v1p6b \
+  --pdk /home/syc/pdk/tsmc180bcd_gen2 --models /home/syc/pdk/.../c018bcd_gen2_v1d6.scs \
+  --corners tt,ff,ss
+designctl process get chip
+```
+
+- `checkin` stamps the project process into the revision (or an explicit `process` override for that
+  revision); `note` returns it, so a result is always traceable to process + version.
+- `snapshot` captures the process; `manifest?snapshot=` returns it.
+- Changing the project process affects **new revisions only** — history keeps the process each
+  revision was made with.
+- If the model file path exists on the host, its sha256 is recorded (`models_sha256`) for provenance.
 
 ## Analog library layout: circuit / tb / sim
 
@@ -306,6 +327,8 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/project` | create project |
 | POST | `/block` | create block |
 | POST | `/checkout` | checkout: `mode=read/write`, `rev=N`, `paths=[...]` batch, `branch` |
+| POST | `/process` | set the project process/PDK binding |
+| GET | `/process` | read the project process binding |
 | POST | `/library` | create a circuit/tb/sim library |
 | GET | `/libraries` | list libraries with object counts |
 | POST | `/checkin` | commit a new revision (`base_rev` required, optional `refs` pins) |
@@ -383,6 +406,7 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 4. ~~merge preview, lease wait/takeover (same-file contention)~~ (v0.7)
 5. ~~Markdown change notes per revision~~ (v0.8)
 6. ~~circuit/tb/sim library taxonomy with sim refs~~ (v0.9)
+7. ~~project-bound process (PDK) stamped into revisions and snapshots~~ (v0.10)
 4. ~~backup/restore/verify and generation rollback~~ (v0.6)
 5. 3-way diff and merge policies
 6. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)

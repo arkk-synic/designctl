@@ -52,6 +52,17 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## Process (PDK) is per project
+
+- Before any sim, read the project process: `designctl process get <project>`. Do not assume a PDK.
+- The project binding is stamped into every new revision automatically. Only override it
+  (`checkin process={...}`) when the run deliberately uses a different process (e.g., a cross-process
+  comparison) — and say so in the change note.
+- Snapshots capture the process; a result from an old revision keeps its original process even after
+  the project moves to a new PDK version.
+- If the model file is on the host, its sha256 is recorded for provenance. Never edit PDK/model files
+  under the store.
+
 ## Library discipline (analog)
 
 - **circuit**: design agents only. Schematics/layouts/symbols/extracted views; never put testbench or

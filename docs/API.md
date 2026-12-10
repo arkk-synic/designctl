@@ -46,6 +46,21 @@ curl -s -X POST localhost:3091/project \
 # {"ok":true,"project":"chip","id":"prj-..."}
 ```
 
+### POST /process / GET /process?project=chip
+
+Bind a process (PDK) to the project. It is stamped into every new sim revision and captured by snapshots.
+
+```bash
+curl -s -X POST localhost:3091/process -H "X-Design-Token: $T" \
+  -d '{"project":"chip","process":{"name":"tsmc180bcd_gen2","version":"v1p6b",
+       "pdk":"/home/syc/pdk/tsmc180bcd_gen2","models":"/home/syc/pdk/.../c018bcd_gen2_v1d6.scs",
+       "corners":["tt","ff","ss"]}}'
+# {"ok":true,"project":"chip","process":{"name":"tsmc180bcd_gen2","version":"v1p6b",...}}
+```
+
+`name` is required; `version`, `pdk`, `models`, `corners`, `notes` are optional. If `models` exists on
+the host, `models_sha256` is recorded. Changing the process affects only new revisions.
+
 ### POST /library
 
 Create an analog library. `kind` is `circuit`, `tb` or `sim`.
@@ -121,9 +136,11 @@ Re-checkout by the same `actor`+`ticket` renews the lease. A different actor/tic
 Fields: `project`, `path`, `actor`, `ticket`, `base_rev` (required unless `force`), `message`,
 `branch` (default `main`), `note` (optional Markdown change note, <= 64 KiB),
 `refs` (optional list of `{"path": "...", "rev": N}` pins; referenced objects and revisions must exist),
+`process` (optional: override the project process for this revision),
 `workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
 
-`refs` is how a **sim** revision records the exact circuit and testbench revisions it ran against:
+The revision is stamped with the project process unless `process` is given. `refs` is how a **sim**
+revision records the exact circuit and testbench revisions it ran against:
 
 ```json
 {"project":"chip","path":"sim/amp/tt_27c_ac","actor":"C","ticket":"T3","base_rev":0,
@@ -178,8 +195,8 @@ Fetch the Markdown change note and refs of a revision.
  "message":"bias tweak","branch":"main","note":"# Change note\n\n## Problem\n..."}
 ```
 
-`GET /history` accepts `&notes=1` to include notes in the revision list. Notes are also rendered
-(escaped) in `/review`.
+`GET /history` accepts `&notes=1` to include notes, refs and process in the revision list. Notes are
+also rendered (escaped) in `/review`.
 
 ### POST /lease/takeover  (admin)
 

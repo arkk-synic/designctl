@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.9.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.10.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -40,6 +40,7 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **未變更 checkin** | 內容相同時釋放租約、不產生新版本 |
 | **樂觀 checkin** | `checkin` 必須帶 `base_rev`；版本已前進就 `409`，不會無聲覆蓋 |
 | **快照** | 不可變的 `path -> revision` manifest；restore 重建目錄並逐一驗證 sha256 |
+| **專案綁定製程（PDK）** | 每個專案绑定自己的製程/PDK（名稱、版本、路徑、角點）；sim 版本與快照會標記所用製程 |
 | **類比庫分類** | 可定義 `circuit` / `tb` / `sim` 庫；sim 版本以 `refs` 釘住所用的 circuit/tb 版本 |
 | **變更註記（Markdown）** | 每個版本可附 Markdown 註記（問題/需求/改動/原因/驗證），可依版本查詢、審查頁顯示 |
 | **證據** | 把模擬/驗證結果掛到 ticket 與版本上 |
@@ -139,6 +140,21 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## 專案綁定製程（PDK）
+
+製程是**專案級**而非全域：`proj_a` 用 tsmc180bcd_gen2，`proj_b` 可用另一 PDK 或另一版本。绑定是專案屬性；每個 sim 版本與快照都會帶上當時的製程。
+
+```bash
+designctl process set chip --name tsmc180bcd_gen2 --version v1p6b \
+  --pdk /home/syc/pdk/tsmc180bcd_gen2 --corners tt,ff,ss
+designctl process get chip
+```
+
+- `checkin` 會把專案製程寫入版本（可用明確 `process` 覆寫），`note` 可查。
+- `snapshot` 捕捉製程，`manifest?snapshot=` 會回傳。
+- 修改製程只影響**新版本**，歷史保留每版當時的製程。
+- 模型檔存在時記錄 `models_sha256` 作為溯源。
 
 ## 類比庫結構：circuit / tb / sim
 
@@ -264,6 +280,8 @@ $CLI branch close chip feature-x --status merged
 | POST | `/project` | 建立專案 |
 | POST | `/block` | 建立 block |
 | POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` 批量、`branch` |
+| POST | `/process` | 設定專案製程/PDK |
+| GET | `/process` | 讀取專案製程 |
 | POST | `/library` | 建立 circuit/tb/sim 庫 |
 | GET | `/libraries` | 列出庫與物件數 |
 | POST | `/checkin` | 提交新版本（必須帶 `base_rev`，可用 `refs` 釘版本） |
@@ -341,6 +359,7 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 4. ~~合併預覽、租約 wait/takeover（同檔競爭）~~ (v0.7)
 5. ~~每個版本的 Markdown 變更註記~~ (v0.8)
 6. ~~circuit/tb/sim 庫分類與 sim refs~~ (v0.9)
+7. ~~專案綁定製程（PDK）標記~~ (v0.10)
 4. ~~備份/還原/驗證與代次回滾~~ (v0.6)
 5. 3-way diff 與合併策略
 6. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)

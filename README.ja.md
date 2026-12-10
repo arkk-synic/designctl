@@ -8,7 +8,7 @@ designctl は、複数の AI エージェントが同じチッププロジェク
 
 Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
 
-ステータス: **MVP (v0.9.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+ステータス: **MVP (v0.10.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
 
 ## なぜ必要か
 
@@ -40,6 +40,7 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **無変更チェックイン** | 内容が同じならリースを解放し、リビジョンを作らない |
 | **楽観的チェックイン** | `checkin` は `base_rev` 必須。古い base は `409`（無言の上書きを防ぐ） |
 | **スナップショット** | 不変の `path -> revision` マニフェスト。restore はツリーを再構築し全 sha256 を検証 |
+| **プロジェクト単位のプロセス(PDK)** | 各プロジェクトが独自のプロセス/PDK（名前・版・パス・コーナー）を束縛。sim リビジョンとスナップショットは使用プロセスを刻印 |
 | **アナログライブラリ分類** | `circuit` / `tb` / `sim` ライブラリを定義可能。sim リビジョンは使用した circuit/tb リビジョンを `refs` で固定 |
 | **変更ノート（Markdown）** | 各リビジョンに Markdown ノート（問題/要件/変更/理由/検証）を添付。リビジョン単位で取得、レビュー画面にも表示 |
 | **エビデンス** | シミュレーション/検証結果をチケットとリビジョンに紐付け |
@@ -142,6 +143,21 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## プロジェクト単位のプロセス（PDK）
+
+プロセスは**プロジェクト単位**です（グローバルではありません）。`proj_a` は tsmc180bcd_gen2、`proj_b` は別 PDK や別バージョンを使えます。バインディングはプロジェクト属性で、各 sim リビジョンとスナップショットに使用プロセスが記録されます。
+
+```bash
+designctl process set chip --name tsmc180bcd_gen2 --version v1p6b \
+  --pdk /home/syc/pdk/tsmc180bcd_gen2 --corners tt,ff,ss
+designctl process get chip
+```
+
+- `checkin` はプロジェクトのプロセスをリビジョンに刻印（明示 `process` で上書き可）。`note` で取得可能。
+- `snapshot` はプロセスを捕捉し、`manifest?snapshot=` が返す。
+- プロセス変更は**新しいリビジョンのみ**に影響し、履歴は各リビジョンのプロセスを保持。
+- モデルファイルが存在する場合 `models_sha256` を記録。
 
 ## アナログライブラリ構成: circuit / tb / sim
 
@@ -268,6 +284,8 @@ fast-forward、両側が同じオブジェクトを変更した場合は 409（`
 | POST | `/project` | プロジェクト作成 |
 | POST | `/block` | ブロック作成 |
 | POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` バッチ、`branch` |
+| POST | `/process` | プロジェクトのプロセス/PDK を設定 |
+| GET | `/process` | プロジェクトのプロセスを取得 |
 | POST | `/library` | circuit/tb/sim ライブラリ作成 |
 | GET | `/libraries` | ライブラリ一覧（オブジェクト数付き） |
 | POST | `/checkin` | 新リビジョン確定（`base_rev` 必須、`refs` でピン留め可） |
@@ -345,6 +363,7 @@ $DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
 4. ~~マージプレビュー、リース wait/takeover（同一ファイル競合）~~ (v0.7)
 5. ~~リビジョン単位の Markdown 変更ノート~~ (v0.8)
 6. ~~circuit/tb/sim ライブラリ分類と sim refs~~ (v0.9)
+7. ~~プロジェクト単位プロセス(PDK)の刻印~~ (v0.10)
 4. ~~バックアップ/リストア/検証と世代ロールバック~~ (v0.6)
 5. 3-way diff とマージポリシー
 6. ~~チェックイン/アウトのモード、revert とスナップショットロールバック~~ (v0.4)

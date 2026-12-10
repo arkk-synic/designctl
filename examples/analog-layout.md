@@ -20,6 +20,22 @@ project: chip
     └── amp/mc_bias             # Monte-Carlo setup
 ```
 
+## Process / PDK binding
+
+The process is bound to the **project**, not to a library:
+
+```bash
+designctl process set chip --name tsmc180bcd_gen2 --version v1p6b \
+  --pdk /home/syc/pdk/tsmc180bcd_gen2 \
+  --models /home/syc/pdk/tsmc180bcd_gen2/v1p6b/models/spectre/c018bcd_gen2_v1d6.scs \
+  --corners tt,ff,ss
+```
+
+Every new revision is stamped with the project process (`process` in the revision; visible via
+`designctl note`), and every snapshot captures it. Changing the process affects new revisions only.
+A sim revision may override the process explicitly for cross-process comparisons — record why in its
+change note.
+
 ## What belongs where
 
 | Library | Put here | Do not put here |

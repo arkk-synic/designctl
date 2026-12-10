@@ -1025,6 +1025,98 @@ class LibraryRefsTest(unittest.TestCase):
                                             "ticket": "T5", "create": True, "library": "nope"})
         self.assertEqual(r["http"], 404)
 
+class ProcessTest(unittest.TestCase):
+    """Project-bound process (PDK) bindings stamped into sim revisions and snapshots."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-proc-")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN="tok", DESIGNCTL_PORT=str(cls.port))
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": "tok"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def sim_checkin(self, project, path, ticket, rev, process=None):
+        libs = {l["name"] for l in self.call("GET", f"/libraries?project={project}")["libraries"]}
+        if "sim" not in libs:
+            self.call("POST", "/library", {"project": project, "name": "sim", "kind": "sim"})
+        r = self.call("POST", "/checkout", {"project": project, "path": path, "actor": "A",
+                                            "ticket": ticket, "create": rev == 0, "library": "sim"})
+        self.assertTrue(r["ok"], r)
+        wf = os.path.join(self.tmp.name, "store", "workspaces", ticket, path)
+        os.makedirs(os.path.dirname(wf), exist_ok=True)
+        with open(wf, "w") as f:
+            f.write(f"deck {rev}\n")
+        body = {"project": project, "path": path, "actor": "A", "ticket": ticket,
+                "base_rev": rev, "message": f"sim r{rev + 1}"}
+        if process:
+            body["process"] = process
+        return self.call("POST", "/checkin", body)
+
+    def test_project_process_binding(self):
+        p1 = {"name": "tsmc180bcd_gen2", "version": "v1p6b",
+              "pdk": "/home/syc/pdk/tsmc180bcd_gen2", "corners": ["tt", "ff", "ss"]}
+        p2 = {"name": "gf180", "version": "v1.0", "pdk": "/pdk/gf180"}
+        r = self.call("POST", "/project", {"name": "proj_a", "actor": "t", "process": p1})
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(self.call("POST", "/project", {"name": "proj_b", "actor": "t", "process": p2})["ok"])
+        self.assertEqual(self.call("GET", "/process?project=proj_a")["process"]["name"], "tsmc180bcd_gen2")
+        self.assertEqual(self.call("GET", "/process?project=proj_b")["process"]["name"], "gf180")
+
+        r = self.sim_checkin("proj_a", "sim/tt_ac", "T1", 0)
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["process"]["name"], "tsmc180bcd_gen2")
+        self.assertEqual(r["process"]["version"], "v1p6b")
+        n = self.call("GET", "/note?project=proj_a&path=sim/tt_ac&rev=1")
+        self.assertEqual(n["process"]["name"], "tsmc180bcd_gen2")
+        # snapshot captures the process
+        r = self.call("POST", "/snapshot", {"project": "proj_a", "name": "g1", "actor": "A"})
+        self.assertEqual(r["process"]["name"], "tsmc180bcd_gen2")
+        m = self.call("GET", "/manifest?project=proj_a&snapshot=g1")
+        self.assertEqual(m["process"]["version"], "v1p6b")
+        # process change affects only new revisions
+        r = self.call("POST", "/process", {"project": "proj_a",
+                                           "process": {"name": "tsmc180bcd_gen2", "version": "v1p7p2a",
+                                                       "corners": ["tt", "ff", "ss"]}})
+        self.assertTrue(r["ok"], r)
+        r = self.sim_checkin("proj_a", "sim/tt_ac", "T2", 1)
+        self.assertEqual(r["process"]["version"], "v1p7p2a")
+        old = self.call("GET", "/note?project=proj_a&path=sim/tt_ac&rev=1")
+        self.assertEqual(old["process"]["version"], "v1p6b")  # history keeps its own process
+        # explicit override is recorded as given
+        r = self.sim_checkin("proj_a", "sim/tt_ac", "T3", 2,
+                             process={"name": "tsmc180bcd_gen2", "version": "v1p7p2a", "notes": "tsmc supply"})
+        self.assertEqual(r["process"]["notes"], "tsmc supply")
+        # invalid process rejected
+        self.assertEqual(self.call("POST", "/process", {"project": "proj_a", "process": {}})["http"], 400)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

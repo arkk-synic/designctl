@@ -171,6 +171,23 @@ def main():
                                             "actor": actor, "ticket": ticket,
                                             "force": "--force" in rest,
                                             "dest": arg(rest, "--dest")}))
+        elif cmd == "process":
+            if rest and rest[0] == "set":
+                body = {"project": rest[1], "actor": actor}
+                for flag, key in (("--name", "name"), ("--version", "version"), ("--pdk", "pdk"),
+                                  ("--models", "models"), ("--notes", "notes")):
+                    v = arg(rest, flag)
+                    if v is not None:
+                        body[key] = v
+                corners = arg(rest, "--corners")
+                if corners:
+                    body["corners"] = [c.strip() for c in corners.split(",") if c.strip()]
+                emit(call("POST", "/process", body))
+            elif rest and rest[0] == "get":
+                emit(call("GET", f"/process?project={rest[1]}"))
+            else:
+                print("usage: designctl process set|get ...", file=sys.stderr)
+                return 2
         elif cmd == "library":
             if rest and rest[0] == "create":
                 emit(call("POST", "/library", {"project": rest[1], "name": rest[2],
