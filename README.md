@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.3.0)**. File and package (multi-file/cellview) objects, project regression gates, role-based tokens, lease renewal, snapshot diff, store GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.4.0)**. File and package objects, read/write/batch/revision checkouts, unchanged no-op check-in, revert and snapshot rollback, gates, roles, lease renewal, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -32,6 +32,10 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **Regression gates** | A project gate command must pass before check-in; snapshot promotion can require a fresh pass |
 | Revisions | Every check-in creates an immutable content-addressed revision (sha256) |
 | **Write leases** | One writer per object; TTL lease; conflicting second writer gets `409` |
+| **Read checkout** | `mode=read` materializes without locking — reviewers and parallel readers never block writers |
+| **Batch checkout** | `paths=[...]` locks several objects in one call; all-or-nothing on conflict |
+| **Revision checkout** | `rev=N` materializes any historical revision for inspection or rework |
+| **No-op check-in** | Checking in unchanged content releases the lease and creates no revision |
 | **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
 | **Snapshots** | Immutable `path -> revision` manifests; restore rebuilds the tree and verifies every sha256 |
 | **Evidence** | Attach simulation/verification results to a ticket and a revision |
@@ -39,6 +43,7 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **Human review** | `/review?project=...` HTML page: changes, snapshots, signoffs; `POST /signoff` records approval |
 | **Role-based tokens** | `admin / writer / reviewer / reader` tokens; agents write, humans review/sign, observers read |
 | **Lease renewal** | `POST /lease/renew` extends a TTL while a long agent task is still running |
+| **Revert / rollback** | `revert` returns one object to an old revision as a new revision; `rollback` moves the whole project to a snapshot (commit) or materializes it (checkout) |
 | **Snapshot diff** | Compare two snapshots (objects, packages, members) to see what a milestone changed |
 | **Store GC** | Dry-run/apply garbage collection for unreferenced blobs |
 | **Audit + status** | Every write is recorded; `GET /status` reports counts, leases and store size |
@@ -155,6 +160,28 @@ A token file may be a single plain token (admin mode) or JSON with several roles
 
 Agents should use a `writer` token; humans a `reviewer` token. That separation is what makes "agents implement, humans sign" enforceable instead of a promise.
 
+## Check-in / check-out and rollback
+
+```bash
+# write checkout (lease) vs read checkout (no lock)
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1
+$CLI checkout chip amp/netlist.scs --actor reviewer --ticket R1 --read
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1 --rev 3      # inspect an old revision
+$CLI checkout-many chip T1 amp/a.scs amp/b.scs amp/cv/amp_sch          # batch, all-or-nothing
+
+# unchanged content -> no revision, lease released
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 5
+
+# rollback one object to revision 2 (creates revision 6, audited)
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1
+$CLI revert chip amp/netlist.scs 2 --actor A --ticket T1 -m "rollback to r2"
+
+# rollback the whole project to a milestone snapshot
+$CLI rollback chip exp1 --mode commit        # new revisions on every changed object
+$CLI rollback chip exp1 --mode checkout      # materialize the snapshot elsewhere
+$CLI leases chip                              # who holds what
+```
+
 ## API overview
 
 All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API.md](docs/API.md).
@@ -163,7 +190,7 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 |---|---|---|
 | POST | `/project` | create project |
 | POST | `/block` | create block |
-| POST | `/checkout` | acquire lease + materialize workspace file |
+| POST | `/checkout` | checkout: `mode=read/write`, `rev=N`, `paths=[...]` batch |
 | POST | `/checkin` | commit a new revision (`base_rev` required) |
 | POST | `/lease/release` | drop a lease |
 | POST | `/lease/renew` | extend a lease TTL |
@@ -180,6 +207,9 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/signoff` | record a human approval/rejection |
 | GET | `/audit` | write-operation audit trail |
 | GET | `/review` | human review HTML page |
+| POST | `/revert` | revert one object to an old revision (new revision) |
+| POST | `/rollback` | move project to a snapshot (`commit`) or materialize it (`checkout`) |
+| GET | `/leases` | active leases (path, holder, ticket, expiry) |
 | POST | `/gc` | unreferenced-blob garbage collection (dry-run by default) |
 | GET | `/health` | liveness |
 
@@ -224,6 +254,7 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 1. ~~cellview/package objects + multi-file transactions~~ (v0.2)
 2. Virtuoso/OA-aware package detection (automatic member discovery from cellview structure)
 3. branches, 3-way diff, merge policies
+4. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)
 4. ~~regression gate: check-in triggers verification, pass required to promote~~ (v0.2)
 5. ~~RBAC (admin/writer/reviewer/reader tokens)~~ (v0.3)
 6. notifications (chat/email) for signoff and blockers

@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.3.0)**。檔案與套件（多檔案/cellview）物件、專案回歸門檻、角色化 token、租約續期、快照 diff、儲存 GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.4.0)**。檔案/套件物件、唯讀/寫入/批量/指定版本 checkout、未變更 no-op checkin、revert 與快照回滾、門檻、角色、租約續期、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -32,6 +32,10 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **回歸門檻（gate）** | 專案門檻命令必須在 checkin 前通過；快照晉升可要求最新一次通過 |
 | 版本 | 每次 checkin 產生不可變的內容尋址版本（sha256） |
 | **寫入租約** | 一個物件同時只有一個寫者；TTL 租約；第二個寫者得到 `409` |
+| **唯讀 checkout** | `mode=read` 不取鎖即可展開；審查者/平行讀取不阻塞寫者 |
+| **批量 checkout** | `paths=[...]` 一次鎖多個物件；衝突時全部回退 |
+| **指定版本 checkout** | `rev=N` 展開任一歷史版本（檢視或重做） |
+| **未變更 checkin** | 內容相同時釋放租約、不產生新版本 |
 | **樂觀 checkin** | `checkin` 必須帶 `base_rev`；版本已前進就 `409`，不會無聲覆蓋 |
 | **快照** | 不可變的 `path -> revision` manifest；restore 重建目錄並逐一驗證 sha256 |
 | **證據** | 把模擬/驗證結果掛到 ticket 與版本上 |
@@ -39,6 +43,7 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **人類審查** | `/review?project=...` HTML 頁面：變更、快照、簽核；`POST /signoff` 記錄核准 |
 | **角色化 token** | `admin / writer / reviewer / reader`；代理寫入、人類審查/簽核、觀察者唯讀 |
 | **租約續期** | `POST /lease/renew` 讓長時間任務延長 TTL |
+| **revert / 回滾** | `revert` 把單一物件退回舊版本（產生新版本）；`rollback` 把專案退回快照（commit/checkout） |
 | **快照 diff** | 比較兩個快照（物件/套件/成員）的差異 |
 | **儲存 GC** | 未被引用的 blob 回收（dry-run/apply） |
 | **稽核 + 狀態** | 所有寫入記錄；`GET /status` 回報數量/租約/容量 |
@@ -150,6 +155,24 @@ token 檔案可以是單一 token（admin 模式）或多角色的 JSON：
 
 代理用 `writer`，人類用 `reviewer`，讓「代理實作、人類簽核」從承諾變成強制。
 
+## Check-in / Check-out 與回滾
+
+```bash
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1            # 寫入（租約）
+$CLI checkout chip amp/netlist.scs --actor reviewer --ticket R1 --read
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1 --rev 3    # 舊版本
+$CLI checkout-many chip T1 amp/a.scs amp/b.scs                      # 批量（全有或全無）
+
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 5     # 未變更則 no-op
+
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1
+$CLI revert chip amp/netlist.scs 2 --actor A --ticket T1 -m "退回 r2"
+
+$CLI rollback chip exp1 --mode commit
+$CLI rollback chip exp1 --mode checkout
+$CLI leases chip
+```
+
 ## API 概覽
 
 全部 JSON；認證標頭 `X-Design-Token`。完整參考：[docs/API.md](docs/API.md)。
@@ -158,7 +181,7 @@ token 檔案可以是單一 token（admin 模式）或多角色的 JSON：
 |---|---|---|
 | POST | `/project` | 建立專案 |
 | POST | `/block` | 建立 block |
-| POST | `/checkout` | 取得租約 + 把檔案展開到工作區 |
+| POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` 批量 |
 | POST | `/checkin` | 提交新版本（必須帶 `base_rev`） |
 | POST | `/lease/release` | 釋放租約 |
 | POST | `/lease/renew` | 延長租約 TTL |
@@ -175,6 +198,9 @@ token 檔案可以是單一 token（admin 模式）或多角色的 JSON：
 | POST | `/signoff` | 記錄人類核准/駁回 |
 | GET | `/audit` | 寫入稽核軌跡 |
 | GET | `/review` | 人類審查 HTML |
+| POST | `/revert` | 單一物件退回舊版本（產生新版本） |
+| POST | `/rollback` | 專案退回快照（commit/checkout） |
+| GET | `/leases` | 活躍租約列表 |
 | POST | `/gc` | 未被引用 blob 回收（預設 dry-run） |
 | GET | `/health` | 健康檢查 |
 
@@ -219,6 +245,7 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 1. ~~cellview/套件物件 + 多檔案交易~~ (v0.2)
 2. Virtuoso/OA 感知的套件自動辨識（依 cellview 結構自動找成員）
 3. 分支、3-way diff、合併策略
+4. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)
 4. ~~回歸門檻：checkin 觸發驗證，通過才能晉升~~ (v0.2)
 5. ~~RBAC（admin/writer/reviewer/reader token）~~ (v0.3)
 6. 通知（聊天/郵件）用於簽核與阻塞

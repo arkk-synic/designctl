@@ -351,6 +351,161 @@ class RoleAndOpsTest(unittest.TestCase):
         self.assertGreaterEqual(g["referenced_blobs"], 2)
         self.assertEqual(g["garbage_blobs"], 0)
         self.assertEqual(self.call("wr", "POST", "/gc", {"dry_run": True})["http"], 403)
+class CheckoutRollbackTest(unittest.TestCase):
+    """Checkout modes (read/batch/revision) and rollback (revert / snapshot rollback)."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-rb-")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN="tok", DESIGNCTL_PORT=str(cls.port))
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": "tok"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def ws(self, ticket, path):
+        return os.path.join(self.tmp.name, "store", "workspaces", ticket, path)
+
+    def test_checkout_modes_and_rollback(self):
+        self.assertTrue(self.call("POST", "/project", {"name": "rb", "actor": "t"})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1", "create": True})["ok"])
+        with open(self.ws("T1", "a.scs"), "w") as f:
+            f.write("v1\n")
+        r = self.call("POST", "/checkin", {"project": "rb", "path": "a.scs", "actor": "A", "ticket": "T1",
+                                           "base_rev": 0})
+        self.assertTrue(r["ok"])
+        rev1_sha = r["sha256"]
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])
+        with open(self.ws("T1", "a.scs"), "a") as f:
+            f.write("v2\n")
+        r = self.call("POST", "/checkin", {"project": "rb", "path": "a.scs", "actor": "A", "ticket": "T1",
+                                           "base_rev": 1})
+        self.assertEqual(r["rev"], 2)
+        self.assertTrue(self.call("POST", "/snapshot", {"project": "rb", "name": "s2", "actor": "A"})["ok"])
+        s2_sha = self.call("GET", "/manifest?project=rb&snapshot=s2")["manifest"]["a.scs"]["sha256"]
+
+        # read checkout never locks
+        r = self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "B",
+                                            "ticket": "T2", "mode": "read"})
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["mode"], "read")
+        self.assertIsNone(r["lease_expires_at"])
+        r = self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "B",
+                                            "ticket": "T2", "mode": "write"})
+        self.assertTrue(r["ok"])  # no lease held yet
+        self.assertTrue(self.call("POST", "/lease/release", {"project": "rb", "path": "a.scs",
+                                                             "actor": "B"})["ok"])
+
+        # revision checkout materializes an old revision
+        r = self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "B",
+                                            "ticket": "T2", "mode": "read", "rev": 1})
+        self.assertTrue(r["ok"])
+        self.assertEqual(r["checked_out_rev"], 1)
+        self.assertEqual(r["sha256"], rev1_sha)
+        with open(self.ws("T2", "a.scs")) as f:
+            self.assertEqual(f.read(), "v1\n")
+
+        # unchanged check-in is a no-op (releases lease, no new revision)
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])
+        r = self.call("POST", "/checkin", {"project": "rb", "path": "a.scs", "actor": "A", "ticket": "T1",
+                                           "base_rev": 2})
+        self.assertTrue(r["ok"])
+        self.assertTrue(r["unchanged"])
+        self.assertEqual(self.call("GET", "/history?project=rb&path=a.scs")["current_rev"], 2)
+
+        # revert to revision 1 creates a new revision with the old content
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])
+        r = self.call("POST", "/revert", {"project": "rb", "path": "a.scs", "rev": 1,
+                                          "actor": "A", "ticket": "T1", "message": "rollback a.scs"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["rev"], 3)
+        self.assertEqual(r["sha256"], rev1_sha)
+        h = self.call("GET", "/history?project=rb&path=a.scs")
+        self.assertEqual(h["current_rev"], 3)
+        self.assertEqual(h["revisions"][-1]["sha"], rev1_sha)
+
+        # batch checkout is all-or-nothing on write
+        for p in ("b.scs", "c.scs"):
+            self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": p, "actor": "A",
+                                                            "ticket": "T1", "create": True})["ok"])
+            with open(self.ws("T1", p), "w") as f:
+                f.write("x\n")
+            self.assertTrue(self.call("POST", "/checkin", {"project": "rb", "path": p, "actor": "A",
+                                                           "ticket": "T1", "base_rev": 0})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "c.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])  # A holds c
+        r = self.call("POST", "/checkout", {"project": "rb", "actor": "B", "ticket": "T2",
+                                            "paths": ["b.scs", "c.scs"], "mode": "write"})
+        self.assertEqual(r["http"], 409)
+        # failed batch must not leave a lease on b.scs
+        r = self.call("POST", "/checkout", {"project": "rb", "path": "b.scs", "actor": "B", "ticket": "T2"})
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(self.call("POST", "/lease/release", {"project": "rb", "path": "b.scs",
+                                                             "actor": "B"})["ok"])
+        self.assertTrue(self.call("POST", "/lease/release", {"project": "rb", "path": "c.scs",
+                                                             "actor": "A"})["ok"])
+
+        # snapshot rollback: commit mode
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "b.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])
+        r = self.call("POST", "/rollback", {"project": "rb", "name": "s2", "actor": "A", "ticket": "T1"})
+        self.assertEqual(r["http"], 409)  # active lease blocks
+        self.assertTrue(self.call("POST", "/lease/release", {"project": "rb", "path": "a.scs",
+                                                             "actor": "A"})["ok"])
+        self.assertTrue(self.call("POST", "/lease/release", {"project": "rb", "path": "b.scs",
+                                                             "actor": "A"})["ok"])
+        r = self.call("POST", "/rollback", {"project": "rb", "name": "s2", "actor": "A", "ticket": "T1"})
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(any(c["path"] == "a.scs" for c in r["changed"]))
+        h = self.call("GET", "/history?project=rb&path=a.scs")
+        self.assertEqual(h["revisions"][-1]["sha"], s2_sha)
+
+        # snapshot rollback: checkout mode
+        r = self.call("POST", "/rollback", {"project": "rb", "name": "s2", "mode": "checkout"})
+        self.assertTrue(r["ok"])
+        self.assertGreaterEqual(r["verified"], 1)
+
+        # leases listing
+        self.assertTrue(self.call("POST", "/checkout", {"project": "rb", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1"})["ok"])
+        r = self.call("GET", "/leases?project=rb")
+        self.assertTrue(any(l["path"] == "a.scs" for l in r["leases"]))
+        self.assertTrue(self.call("POST", "/lease/release", {"project": "rb", "path": "a.scs",
+                                                             "actor": "A"})["ok"])
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

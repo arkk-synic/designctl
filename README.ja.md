@@ -8,7 +8,7 @@ designctl は、複数の AI エージェントが同じチッププロジェク
 
 Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
 
-ステータス: **MVP (v0.3.0)**。ファイルおよびパッケージ（複数ファイル/セルビュー）オブジェクト、プロジェクト回帰ゲート、ロール別トークン、リース更新、スナップショット diff、ストア GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+ステータス: **MVP (v0.4.0)**。ファイル/パッケージオブジェクト、読み取り/書き込み/バッチ/リビジョン指定チェックアウト、無変更チェックインの no-op、revert とスナップショットロールバック、ゲート、ロール、リース更新、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
 
 ## なぜ必要か
 
@@ -32,6 +32,10 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **回帰ゲート** | プロジェクトのゲートコマンドがチェックイン前に合格必須。スナップショット昇格に最新合格を要求可能 |
 | リビジョン | チェックインごとに不変の内容アドレス指定リビジョン（sha256）を作成 |
 | **書き込みリース** | 1 オブジェクト 1 書き込み者。TTL リース。2 人目は `409` |
+| **読み取りチェックアウト** | `mode=read` はロックせず展開。レビュー担当や並行読者は書き込みを妨げない |
+| **バッチチェックアウト** | `paths=[...]` で複数オブジェクトを一括ロック。競合時は全ロールバック |
+| **リビジョン指定チェックアウト** | `rev=N` で過去リビジョンを展開（確認・再作業用） |
+| **無変更チェックイン** | 内容が同じならリースを解放し、リビジョンを作らない |
 | **楽観的チェックイン** | `checkin` は `base_rev` 必須。古い base は `409`（無言の上書きを防ぐ） |
 | **スナップショット** | 不変の `path -> revision` マニフェスト。restore はツリーを再構築し全 sha256 を検証 |
 | **エビデンス** | シミュレーション/検証結果をチケットとリビジョンに紐付け |
@@ -39,6 +43,7 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **人間レビュー** | `/review?project=...` の HTML ページ（変更・スナップショット・サインオフ）。`POST /signoff` で承認記録 |
 | **ロール別トークン** | `admin / writer / reviewer / reader`。エージェントは書き込み、人間はレビュー/承認、観測者は読み取り |
 | **リース更新** | `POST /lease/renew` で長時間タスク中の TTL を延長 |
+| **revert / ロールバック** | `revert` は 1 オブジェクトを旧リビジョンへ（新リビジョン作成）。`rollback` はプロジェクトをスナップショットへ（commit/checkout） |
 | **スナップショット diff** | 2 つのスナップショット（オブジェクト/パッケージ/メンバー）を比較 |
 | **ストア GC** | 未参照 blob のガベージコレクション（dry-run/apply） |
 | **監査 + 状態** | 全書き込みを記録。`GET /status` で件数/リース/ストア容量 |
@@ -150,6 +155,24 @@ $CLI snapshot chip milestone-2 --actor A --require-gate
 
 エージェントは `writer`、人間は `reviewer` を使います。これにより「エージェントが実装し、人間が承認する」が約束ではなく強制になります。
 
+## チェックイン / チェックアウトとロールバック
+
+```bash
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1            # 書き込み（リース）
+$CLI checkout chip amp/netlist.scs --actor reviewer --ticket R1 --read
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1 --rev 3    # 旧リビジョン
+$CLI checkout-many chip T1 amp/a.scs amp/b.scs                      # バッチ（全or無）
+
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 5     # 無変更なら no-op
+
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1
+$CLI revert chip amp/netlist.scs 2 --actor A --ticket T1 -m "r2 に戻す"
+
+$CLI rollback chip exp1 --mode commit
+$CLI rollback chip exp1 --mode checkout
+$CLI leases chip
+```
+
 ## API 概要
 
 すべて JSON。認証: ヘッダー `X-Design-Token`。詳細は [docs/API.md](docs/API.md)。
@@ -158,7 +181,7 @@ $CLI snapshot chip milestone-2 --actor A --require-gate
 |---|---|---|
 | POST | `/project` | プロジェクト作成 |
 | POST | `/block` | ブロック作成 |
-| POST | `/checkout` | リース取得 + ワークスペースへファイル展開 |
+| POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` バッチ |
 | POST | `/checkin` | 新リビジョン確定（`base_rev` 必須） |
 | POST | `/lease/release` | リース解放 |
 | POST | `/lease/renew` | リース TTL 延長 |
@@ -175,6 +198,9 @@ $CLI snapshot chip milestone-2 --actor A --require-gate
 | POST | `/signoff` | 人間の承認/却下を記録 |
 | GET | `/audit` | 書き込み監査ログ |
 | GET | `/review` | 人間用レビュー HTML |
+| POST | `/revert` | 1 オブジェクトを旧リビジョンへ（新リビジョン） |
+| POST | `/rollback` | プロジェクトをスナップショットへ（commit/checkout） |
+| GET | `/leases` | 有効リース一覧 |
 | POST | `/gc` | 未参照 blob の GC（既定 dry-run） |
 | GET | `/health` | ヘルスチェック |
 
@@ -219,6 +245,7 @@ $DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
 1. ~~セルビュー/パッケージオブジェクト + 複数ファイルトランザクション~~ (v0.2)
 2. Virtuoso/OA 対応のパッケージ自動検出（セルビュー構造からメンバーを自動認識）
 3. ブランチ、3-way diff、マージポリシー
+4. ~~チェックイン/アウトのモード、revert とスナップショットロールバック~~ (v0.4)
 4. ~~回帰ゲート: チェックインが検証を起動し、合格必須で昇格~~ (v0.2)
 5. ~~RBAC（admin/writer/reviewer/reader トークン）~~ (v0.3)
 6. 通知（チャット/メール）でサインオフとブロッカーを通知

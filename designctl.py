@@ -106,6 +106,9 @@ ROLE_RULES = {
     "/gc": {"admin"},
     "/status": {"reader"},
     "/snapshot/diff": {"reader"},
+    "/revert": {"admin", "writer"},
+    "/rollback": {"admin", "writer"},
+    "/leases": {"reader"},
 }
 
 
@@ -380,55 +383,117 @@ def op_block_create(body):
     return {"block": name, "id": bid}
 
 
-def op_checkout(body):
-    project = body["project"]
-    path = body["path"]
-    actor = body.get("actor") or "agent"
-    ticket = body.get("ticket") or "adhoc"
-    ttl = int(body.get("ttl") or 900)
-    create = bool(body.get("create"))
-    con = db()
-    obj = get_object(con, project, path)
-    if obj is None:
-        if not create:
-            con.close()
-            raise ApiError(404, "object not found (use create=true)")
-        kind = body.get("kind") or "file"
-        require(kind in ("file", "package"), 400, "kind must be file or package")
-        oid = new_id("obj")
-        con.execute("INSERT INTO objects(id,project,block,path,kind,current_rev,current_sha,updated_at) VALUES(?,?,?,?,?,0,NULL,?)",
-                    (oid, project, body.get("block"), path, kind, time.time()))
-        con.commit()
-        obj = get_object(con, project, path)
+def _materialize(obj, sha, wpath, rev=None):
+    if obj["kind"] == "package":
+        return package_materialize(sha, wpath)
+    import shutil
+    os.makedirs(os.path.dirname(wpath) or ".", exist_ok=True)
+    shutil.copyfile(blob_get(sha), wpath)
+    return None
+
+
+def _lease_acquire(con, obj, actor, ticket, ttl):
     lease = active_lease(con, obj["id"])
     if lease and not (lease["holder"] == actor and lease["ticket"] == ticket):
-        con.close()
-        raise ApiError(409, f"object locked by {lease['holder']} ticket={lease['ticket']} "
-                            f"until {time.strftime('%H:%M:%S', time.localtime(lease['expires_at']))}")
+        return None, f"object locked by {lease['holder']} ticket={lease['ticket']}"
     if lease:
         con.execute("UPDATE leases SET expires_at=? WHERE object_id=?", (time.time() + ttl, obj["id"]))
     else:
         con.execute("INSERT INTO leases(object_id,holder,ticket,expires_at,created_at) VALUES(?,?,?,?,?)",
                     (obj["id"], actor, ticket, time.time() + ttl, time.time()))
+    return lease, None
+
+
+def _checkout_one(con, project, path, actor, ticket, ttl, create, kind, mode, rev, force=False):
+    """Materialize an object (current or a given revision) into the ticket workspace.
+
+    mode=write acquires a lease; mode=read never locks. Returns a result dict.
+    """
+    obj = get_object(con, project, path)
+    if obj is None:
+        if mode == "read" or not create:
+            raise ApiError(404, "object not found (use create=true)")
+        kind = kind or "file"
+        require(kind in ("file", "package"), 400, "kind must be file or package")
+        oid = new_id("obj")
+        con.execute("INSERT INTO objects(id,project,block,path,kind,current_rev,current_sha,updated_at) "
+                    "VALUES(?,?,?,?,?,0,NULL,?)", (oid, project, None, path, kind, time.time()))
+        con.commit()
+        obj = get_object(con, project, path)
     workdir = os.path.join(WS, ticket)
     wpath = os.path.join(workdir, path)
-    os.makedirs(os.path.dirname(wpath), exist_ok=True)
-    if obj["current_sha"] and not os.path.exists(wpath):
-        if obj["kind"] == "package":
-            package_materialize(obj["current_sha"], wpath)
-        else:
-            import shutil
-            shutil.copyfile(blob_get(obj["current_sha"]), wpath)
+    os.makedirs(os.path.dirname(wpath) or workdir, exist_ok=True)
+    target_rev = obj["current_rev"]
+    target_sha = obj["current_sha"]
+    if rev is not None:
+        require(int(rev) >= 1, 400, "rev must be >= 1")
+        r = con.execute("SELECT sha,size FROM revisions WHERE object_id=? AND rev=?", (obj["id"], int(rev))).fetchone()
+        require(r is not None, 404, f"revision {rev} not found")
+        target_rev, target_sha = int(rev), r["sha"]
+    if target_sha and (not os.path.exists(wpath) or
+                       (rev is not None and (mode == "read" or force))):
+        _materialize(obj, target_sha, wpath, target_rev)
+    # local dirtiness (informational)
     dirty = False
-    if obj["current_sha"] and os.path.exists(wpath):
+    if target_sha and os.path.exists(wpath):
         if obj["kind"] == "package":
-            dirty = package_scan(wpath) != package_load(obj["current_sha"])
+            dirty = package_scan(wpath) != package_load(target_sha)
         else:
-            dirty = blob_put(wpath)[0] != obj["current_sha"]
-    audit(con, actor, "checkout", f"{project}:{path}", {"ticket": ticket, "ttl": ttl})
+            dirty = sha256_file(wpath) != target_sha
+    lease_result = None
+    if mode == "write":
+        _, err = _lease_acquire(con, obj, actor, ticket, ttl)
+        if err:
+            raise ApiError(409, err)
+        lease_result = round(time.time() + ttl, 1)
+    audit(con, actor, "checkout", f"{project}:{path}",
+          {"ticket": ticket, "ttl": ttl, "mode": mode, "rev": target_rev})
+    return {"object": path, "rev": target_rev, "checked_out_rev": target_rev,
+            "current_rev": obj["current_rev"], "sha256": target_sha, "kind": obj["kind"],
+            "workspace_file": wpath, "mode": mode, "local_dirty": dirty,
+            "lease_expires_at": lease_result}
+
+
+def op_checkout(body):
+    project = body["project"]
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    ttl = int(body.get("ttl") or 900)
+    mode = body.get("mode") or "write"
+    require(mode in ("read", "write"), 400, "mode must be read or write")
+    rev = body.get("rev")
+    paths = body.get("paths")
+    con = db()
+    if paths:
+        require(isinstance(paths, list) and paths, 400, "paths must be a non-empty list")
+        results = []
+        acquired = []
+        try:
+            for item in paths:
+                if isinstance(item, str):
+                    item = {"path": item}
+                r = _checkout_one(con, project, item["path"], actor, ticket, ttl,
+                                  item.get("create", False), item.get("kind"), mode, item.get("rev"),
+                                  bool(item.get("force", body.get("force"))))
+                results.append(r)
+                if mode == "write":
+                    obj = get_object(con, project, item["path"])
+                    acquired.append(obj["id"])
+        except ApiError:
+            # all-or-nothing for write batches: release leases acquired in this request
+            for oid in acquired:
+                con.execute("DELETE FROM leases WHERE object_id=?", (oid,))
+            con.commit()
+            con.close()
+            raise
+        con.commit()
+        con.close()
+        return {"objects": results, "mode": mode, "ticket": ticket}
+    r = _checkout_one(con, project, body["path"], actor, ticket, ttl, bool(body.get("create")),
+                      body.get("kind"), mode, rev, bool(body.get("force")))
+    con.commit()
     con.close()
-    return {"object": path, "rev": obj["current_rev"], "workspace_file": wpath, "local_dirty": dirty,
-            "lease_expires_at": round(time.time() + ttl, 1)}
+    return r
 
 
 def op_checkin(body):
@@ -460,6 +525,12 @@ def op_checkin(body):
     else:
         sha, size = blob_put(src)
         members = None
+    if sha == obj["current_sha"]:
+        con.execute("DELETE FROM leases WHERE object_id=?", (obj["id"],))
+        audit(con, actor, "checkin.noop", f"{project}:{path}", {"rev": obj["current_rev"], "ticket": ticket})
+        con.close()
+        return {"object": path, "rev": obj["current_rev"], "sha256": sha, "kind": obj["kind"],
+                "unchanged": True, "members": members}
     rev = obj["current_rev"] + 1
     rid = new_id("rev")
     con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents) VALUES(?,?,?,?,?,?,?,?,?,?)",
@@ -856,6 +927,93 @@ def op_gc(body):
             "project": project or "ALL"}
 
 
+def op_revert(body):
+    project = body["project"]
+    path = body["path"]
+    target = int(body["rev"])
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    message = body.get("message") or f"revert to r{target}"
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    lease = active_lease(con, obj["id"])
+    require(lease is not None, 409, "no active lease (checkout first)")
+    require(lease["holder"] == actor and lease["ticket"] == ticket, 409, "lease held by someone else")
+    row = con.execute("SELECT rev,sha,size FROM revisions WHERE object_id=? AND rev=?", (obj["id"], target)).fetchone()
+    require(row is not None, 404, f"revision {target} not found")
+    new_rev = obj["current_rev"] + 1
+    con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (new_id("rev"), obj["id"], new_rev, row["sha"], row["size"], actor, ticket, message,
+                 time.time(), json.dumps([obj["current_rev"]])))
+    con.execute("UPDATE objects SET current_rev=?,current_sha=?,updated_at=? WHERE id=?",
+                (new_rev, row["sha"], time.time(), obj["id"]))
+    con.execute("DELETE FROM leases WHERE object_id=?", (obj["id"],))
+    audit(con, actor, "revert", f"{project}:{path}",
+          {"from_rev": obj["current_rev"], "to_rev": target, "new_rev": new_rev, "ticket": ticket})
+    con.close()
+    return {"object": path, "rev": new_rev, "reverted_from": target, "sha256": row["sha"], "kind": obj["kind"]}
+
+
+def op_rollback(body):
+    project = body["project"]
+    snapshot = body["name"]
+    mode = body.get("mode") or "commit"
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    require(mode in ("commit", "checkout"), 400, "mode must be commit or checkout")
+    if mode == "checkout":
+        r = op_restore({"project": project, "name": snapshot, "dest": body.get("dest")})
+        return {**r, "mode": "checkout"}
+    con = db()
+    s = con.execute("SELECT manifest FROM snapshots WHERE project=? AND name=?", (project, snapshot)).fetchone()
+    require(s is not None, 404, "snapshot not found")
+    manifest = json.loads(s["manifest"])
+    active = con.execute("""SELECT count(*) FROM leases l JOIN objects o ON o.id=l.object_id WHERE o.project=?""",
+                         (project,)).fetchone()[0]
+    require(active == 0 or body.get("force"), 409, f"{active} active lease(s); release them or pass force=true")
+    changed, skipped, missing = [], [], []
+    for path, meta in sorted(manifest.items()):
+        obj = get_object(con, project, path)
+        if obj is None:
+            missing.append(path)
+            continue
+        if obj["current_sha"] == meta.get("sha256"):
+            skipped.append(path)
+            continue
+        row = con.execute("SELECT size FROM revisions WHERE object_id=? AND rev=?", (obj["id"], meta.get("rev"))).fetchone()
+        size = row["size"] if row else 0
+        new_rev = obj["current_rev"] + 1
+        con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents) "
+                    "VALUES(?,?,?,?,?,?,?,?,?,?)",
+                    (new_id("rev"), obj["id"], new_rev, meta.get("sha256"), size, actor, ticket,
+                     f"rollback to snapshot {snapshot}", time.time(), json.dumps([obj["current_rev"]])))
+        con.execute("UPDATE objects SET current_rev=?,current_sha=?,updated_at=? WHERE id=?",
+                    (new_rev, meta.get("sha256"), time.time(), obj["id"]))
+        changed.append({"path": path, "rev": new_rev, "sha256": meta.get("sha256")})
+    audit(con, actor, "rollback", f"{project}/{snapshot}",
+          {"mode": "commit", "changed": len(changed), "skipped": len(skipped), "missing": len(missing)})
+    con.close()
+    return {"project": project, "snapshot": snapshot, "mode": "commit",
+            "changed": changed, "skipped": skipped, "missing": missing}
+
+
+def op_leases(body):
+    project = body.get("project")
+    con = db()
+    args = []
+    q = "SELECT l.holder,l.ticket,l.expires_at,o.path,o.project FROM leases l JOIN objects o ON o.id=l.object_id"
+    if project:
+        q += " WHERE o.project=?"
+        args.append(project)
+    q += " ORDER BY l.expires_at"
+    rows = con.execute(q, args).fetchall()
+    con.close()
+    now = time.time()
+    return {"leases": [dict(r, expired=r["expires_at"] <= now) for r in rows if r["expires_at"] > now]}
+
+
 ROUTES = {
     ("POST", "/project"): op_project_create,
     ("POST", "/block"): op_block_create,
@@ -879,12 +1037,15 @@ ROUTES = {
     ("GET", "/status"): op_status,
     ("POST", "/snapshot/diff"): op_snapshot_diff,
     ("POST", "/gc"): op_gc,
+    ("POST", "/revert"): op_revert,
+    ("POST", "/rollback"): op_rollback,
 }
 
 GET_MAP = {
     "/audit": op_audit_list,
     "/gate": op_gate_get,
     "/status": op_status,
+    "/leases": op_leases,
     "/manifest": op_manifest,
     "/history": op_history,
     "/diff": op_diff,

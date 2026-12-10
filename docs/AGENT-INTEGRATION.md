@@ -10,11 +10,19 @@ system instructions.
    Never reuse a human's reviewer token from an agent.
 1. **One ticket = one unit of work.** An agent works under a ticket id. Use it as `ticket` in every
    API call, and in evidence.
+1. **Choose the right checkout.** `mode=write` when you will edit; `mode=read` for inspection,
+   review or parallel reading; `paths=[...]` to reserve several objects at once; `rev=N` to reopen a
+   historical revision.
 2. **Lease before any write.** Call `checkout` on the exact object you will edit. Never edit a file
    outside your ticket workspace, and never modify another agent's workspace.
 3. **A `409` is normal.** It means someone else holds the lease or the revision moved on. Back off
    (a few seconds, with jitter), re-read the object with `history`/`context`, then retry.
-4. **Check in with `base_rev`.** The revision you started from is the base. If check-in is rejected,
+4. **Check in with `base_rev`.** An unchanged check-in is a no-op and releases your lease — use it to
+   close a checkout you no longer need.
+5. **Roll back deliberately.** `revert` one object to an old revision (creates a new revision, never
+   rewrites history). `rollback <snapshot> --mode commit` moves the whole project to a milestone; it
+   requires all leases released (or `--force`). Record the snapshot name in your report.
+6. **Check in with `base_rev`.** The revision you started from is the base. If check-in is rejected,
    re-read, re-apply your change if it still makes sense, and retry with the new base.
 5. **Snapshot at milestones.** A milestone (first working simulation, layout complete, tape-out
    candidate) is a `snapshot`. Progress must be reproducible from a snapshot.

@@ -68,9 +68,16 @@ def main():
         elif cmd == "block":
             emit(call("POST", "/block", {"project": rest[0], "name": rest[1], "actor": actor}))
         elif cmd == "checkout":
-            emit(call("POST", "/checkout", {"project": rest[0], "path": rest[1], "actor": actor,
-                                            "ticket": ticket, "create": "--create" in rest,
-                                            "kind": arg(rest, "--kind", "file"),
+            body = {"project": rest[0], "path": rest[1], "actor": actor, "ticket": ticket,
+                    "create": "--create" in rest, "kind": arg(rest, "--kind", "file"),
+                    "mode": "read" if "--read" in rest else "write", "ttl": int(arg(rest, "--ttl", 900))}
+            if arg(rest, "--rev"):
+                body["rev"] = int(arg(rest, "--rev"))
+            emit(call("POST", "/checkout", body))
+        elif cmd == "checkout-many":
+            paths = [p for p in rest[2:] if not p.startswith("--")]
+            emit(call("POST", "/checkout", {"project": rest[0], "actor": actor, "ticket": rest[1],
+                                            "paths": paths, "mode": "read" if "--read" in rest else "write",
                                             "ttl": int(arg(rest, "--ttl", 900))}))
         elif cmd == "checkin":
             base = arg(rest, "--base")
@@ -107,6 +114,17 @@ def main():
             emit(call("GET", f"/changes?project={rest[0]}"))
         elif cmd == "context":
             emit(call("GET", f"/context?project={rest[0]}"))
+        elif cmd == "revert":
+            emit(call("POST", "/revert", {"project": rest[0], "path": rest[1], "rev": int(rest[2]),
+                                          "actor": actor, "ticket": ticket, "message": msg}))
+        elif cmd == "rollback":
+            emit(call("POST", "/rollback", {"project": rest[0], "name": rest[1],
+                                            "mode": arg(rest, "--mode", "commit"),
+                                            "actor": actor, "ticket": ticket,
+                                            "force": "--force" in rest,
+                                            "dest": arg(rest, "--dest")}))
+        elif cmd == "leases":
+            emit(call("GET", f"/leases?project={rest[0]}" if rest else "/leases"))
         elif cmd == "status":
             emit(call("GET", "/status"))
         elif cmd == "snapshot-diff":

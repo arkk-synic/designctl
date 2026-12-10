@@ -58,11 +58,23 @@ curl -s -X POST localhost:3091/block -H "X-Design-Token: $T" \
 Acquires a lease on `project:path` and materializes the current revision at
 `<store>/workspaces/<ticket>/<path>`.
 
-Fields: `project`, `path`, `actor`, `ticket`, `ttl` (seconds, default 900),
-`create` (bool, create the object if missing), `block` (optional),
-`kind` (optional, `file` or `package`; default `file`).
+Fields: `project`, `actor`, `ticket`, `ttl` (seconds, default 900), `mode` (`read` or `write`),
+`rev` (optional revision to materialize), `create` (bool; write mode only), `kind` (`file` or
+`package`; write/create only), `force` (overwrite a dirty workspace when checking out an old revision),
+`paths` (batch mode: list of `"path"` strings or `{path, create, kind, rev, force}` objects).
 
-For a `package`, `path` is a workspace directory; checkout materializes every member of the current
+Semantics:
+
+- `mode=write` (default) acquires a TTL lease on the object; a second writer gets `409`.
+- `mode=read` never locks; suitable for reviewers, parallel readers and CI. `read` cannot create objects.
+- `rev=N` materializes that historical revision instead of the current one; in `read` mode it overwrites
+  the workspace copy, in `write` mode pass `force=true` to overwrite dirty files.
+- `paths=[...]` checks out several objects in one call. Batch `write` is all-or-nothing: if any object
+  conflicts, leases acquired by the same call are released and the request fails with `409`.
+- The response reports `checked_out_rev` and `current_rev` separately — check in against `current_rev`
+  (`base_rev`) even when you checked out an old revision.
+
+For a `package`, `path` is a workspace directory; checkout materializes every member of the selected
 revision into it.
 
 ```bash
@@ -95,6 +107,8 @@ curl -s -X POST localhost:3091/checkin -H "X-Design-Token: $T" \
 - Stale base → `409 conflict: current rev is N, expected M`.
 - No lease / wrong holder → `409`.
 - Check-in deletes the lease.
+- **No-op check-in**: if the content is identical to the current revision, no revision is created, the
+  lease is released and the response carries `"unchanged": true`.
 - **Package objects**: check-in hashes every file under the workspace directory (ignoring `.git`,
   `__pycache__`, `.DS_Store`, `*.pyc`) and stores one immutable package manifest; the response adds
   `"kind": "package"` and `"members": <count>`.
@@ -133,6 +147,37 @@ curl -s -X POST localhost:3091/lease/renew -H "X-Design-Token: $T" \
 ```bash
 curl -s -X POST localhost:3091/lease/release -H "X-Design-Token: $T" \
   -d '{"project":"chip","path":"amp/netlist.scs","actor":"A"}'
+```
+
+### POST /revert
+
+Revert one object to an old revision by creating a **new** revision with the old content (audited;
+never rewrites history). Requires an active lease held by the caller.
+
+```bash
+curl -s -X POST localhost:3091/revert -H "X-Design-Token: $T" \
+  -d '{"project":"chip","path":"amp/netlist.scs","rev":2,"actor":"A","ticket":"T1","message":"rollback to r2"}'
+# {"ok":true,"object":"amp/netlist.scs","rev":6,"reverted_from":2,"sha256":"..."}
+```
+
+### POST /rollback
+
+Move the whole project to a snapshot.
+
+- `mode=commit` (default): for every object whose content differs from the snapshot, create a new
+  revision with the snapshot content. Refuses with `409` while any lease is active unless `force=true`.
+- `mode=checkout`: materialize the snapshot into a directory (same as `/restore`).
+
+```bash
+curl -s -X POST localhost:3091/rollback -H "X-Design-Token: $T" \
+  -d '{"project":"chip","name":"exp1","mode":"commit","actor":"A","ticket":"T1"}'
+# {"ok":true,"changed":[{"path":"amp/netlist.scs","rev":7,"sha256":"..."}],"skipped":[],"missing":[]}
+```
+
+### GET /leases?project=chip
+
+```json
+{"ok":true,"leases":[{"holder":"A","ticket":"T1","path":"amp/netlist.scs","expires_at":1796899999.0}]}
 ```
 
 ## Snapshots and manifests
@@ -297,7 +342,11 @@ HTML page listing recent changes, snapshots and signoffs. Read-only; no token re
 |---|---|
 | `designctl init` | `POST /project` |
 | `designctl block` | `POST /block` |
-| `designctl checkout` | `POST /checkout` |
+| `designctl checkout` | `POST /checkout` (`--read`, `--rev N`) |
+| `designctl checkout-many` | `POST /checkout` with `paths` |
+| `designctl revert` | `POST /revert` |
+| `designctl rollback` | `POST /rollback` |
+| `designctl leases` | `GET /leases` |
 | `designctl checkin` | `POST /checkin` |
 | `designctl release` | `POST /lease/release` |
 | `designctl manifest` | `GET /manifest` |
