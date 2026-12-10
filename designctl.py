@@ -1055,7 +1055,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.3"
+    server_version = "designctl/0.4"
 
     def log_message(self, *a):
         pass
