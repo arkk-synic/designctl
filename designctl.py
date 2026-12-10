@@ -364,7 +364,7 @@ def require_library(con, project, name):
     return row
 
 
-PROCESS_FIELDS = ("name", "version", "pdk", "models", "corners", "process_code", "pdk_id", "options")
+PROCESS_FIELDS = ("name", "version", "pdk", "models", "corners", "process_code", "pdk_id", "options", "notes")
 
 
 def get_pdk(con, pdk_id=None, name=None, version=None):
