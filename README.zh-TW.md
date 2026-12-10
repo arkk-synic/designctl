@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.5.0)**。檔案/套件物件、含衝突偵測的分支管理與合併、唯讀/寫入/批量/指定版本 checkout、revert 與快照回滾、門檻、角色、租約續期、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.6.0)**。檔案/套件、含衝突偵測的分支與合併、checkout/checkin 模式、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -136,6 +136,16 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
 
+## 耐久性與災難復原
+
+- **斷電 / 硬崩潰**：SQLite WAL + `synchronous=FULL`，啟動時 `PRAGMA quick_check`。kill -9 後儲存仍一致，下次啟動重放 WAL。`GET /verify` 回報完整性、引用 blob 與抽樣雜湊。
+- **備份**：`designctl backup --to <dir>` 不停機一致性備份（SQLite backup API + blobs + manifest + 驗證）。
+- **誤刪 / 磁碟遺失**：`designctl restore --from <backup> --to <store> [--force]` 還原到新目錄並驗證後再啟服務。
+- **回滾到指定代次**：每個 snapshot 就是一個代次。`designctl generations <project>` 列出；`rollback <project> <snapshot> --mode commit` 把專案（或 `--branch` 分支）回到該代次（產生新版本並稽核）；單一物件用 `revert`。
+- **誤編輯/誤 checkin**：revert / rollback；歷史不重寫，因此永遠可恢復。
+
+建議：每次 snapshot 後立即 backup；大批代理工作前先 backup。
+
 ## 角色與 token
 
 token 檔案可以是單一 token（admin 模式）或多角色的 JSON：
@@ -217,6 +227,8 @@ $CLI branch close chip feature-x --status merged
 | POST | `/signoff` | 記錄人類核准/駁回 |
 | GET | `/audit` | 寫入稽核軌跡 |
 | GET | `/review` | 人類審查 HTML |
+| GET | `/generations` | 里程碑快照（代次）列表 |
+| GET | `/verify` | 完整性 + 引用 blob + 數量 |
 | POST | `/revert` | 單一物件退回舊版本（產生新版本） |
 | POST | `/rollback` | 專案退回快照（commit/checkout） |
 | POST | `/branch` | 從 main/其他分支建立分支 |
@@ -268,8 +280,9 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 1. ~~cellview/套件物件 + 多檔案交易~~ (v0.2)
 2. Virtuoso/OA 感知的套件自動辨識（依 cellview 結構自動找成員）
 3. ~~分支與合併（fast-forward + 衝突）~~ (v0.5)
-4. 3-way diff 與合併策略
-5. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)
+4. ~~備份/還原/驗證與代次回滾~~ (v0.6)
+5. 3-way diff 與合併策略
+6. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)
 4. ~~回歸門檻：checkin 觸發驗證，通過才能晉升~~ (v0.2)
 5. ~~RBAC（admin/writer/reviewer/reader token）~~ (v0.3)
 6. 通知（聊天/郵件）用於簽核與阻塞

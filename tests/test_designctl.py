@@ -12,6 +12,8 @@ import urllib.error
 import urllib.request
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if ROOT not in sys.path:
+    sys.path.insert(0, ROOT)
 SERVER = os.path.join(ROOT, "designctl.py")
 TOKEN = "test-token"
 
@@ -635,6 +637,94 @@ class BranchTest(unittest.TestCase):
                                             "ticket": "R1", "mode": "read", "branch": "f2"})
         self.assertTrue(r["ok"])
 
+
+
+class DurabilityBackupTest(unittest.TestCase):
+    """Power-loss style crash, backup/restore round trip, generations."""
+
+    def call(self, url, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": "tok"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def start(self, store, port):
+        env = dict(os.environ, DESIGNCTL_STORE=store, DESIGNCTL_TOKEN="tok", DESIGNCTL_PORT=str(port))
+        return subprocess.Popen([sys.executable, SERVER], env=env,
+                                stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+
+    def wait(self, url):
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    def test_crash_and_restore(self):
+        import shutil
+        tmp = tempfile.mkdtemp(prefix="designctl-dr-")
+        store = os.path.join(tmp, "store")
+        port = free_port()
+        url = f"http://127.0.0.1:{port}"
+        proc = self.start(store, port)
+        self.wait(url)
+        try:
+            self.call(url, "POST", "/project", {"name": "dr", "actor": "t"})
+            for i in range(3):
+                r = self.call(url, "POST", "/checkout", {"project": "dr", "path": "a.scs", "actor": "A",
+                                                         "ticket": "T1", "create": i == 0})
+                self.assertTrue(r["ok"], r)
+                wf = os.path.join(store, "workspaces", "T1", "a.scs")
+                os.makedirs(os.path.dirname(wf), exist_ok=True)
+                with open(wf, "w") as f:
+                    f.write(f"v{i}\n")
+                r = self.call(url, "POST", "/checkin", {"project": "dr", "path": "a.scs", "actor": "A",
+                                                        "ticket": "T1", "base_rev": i})
+                self.assertTrue(r["ok"], r)
+            self.call(url, "POST", "/snapshot", {"project": "dr", "name": "g1", "actor": "A"})
+            before = self.call(url, "GET", "/manifest?project=dr")
+            gens = self.call(url, "GET", "/generations?project=dr")
+            self.assertEqual([g["snapshot"] for g in gens["generations"]], ["g1"])
+        finally:
+            proc.kill()  # hard kill: simulate power loss
+            proc.wait(timeout=10)
+        proc2 = self.start(store, port)
+        self.wait(url)
+        try:
+            v = self.call(url, "GET", "/verify")
+            self.assertTrue(v["ok"], v)
+            self.assertEqual(v["counts"]["revisions"], 3)
+            self.assertEqual(self.call(url, "GET", "/manifest?project=dr")["manifest"], before["manifest"])
+        finally:
+            proc2.terminate()
+            proc2.wait(timeout=10)
+
+        # backup -> simulate accidental store deletion -> restore -> verify
+        import designctl as dc
+        backup = os.path.join(tmp, "backup")
+        r = dc.backup_store(backup, store=store)
+        self.assertTrue(r["verified"])
+        shutil.rmtree(store)
+        r = dc.restore_store(backup, store)
+        self.assertTrue(r["verified"])
+        self.assertEqual(r["counts"]["revisions"], 3)
+        proc3 = self.start(store, port)
+        self.wait(url)
+        try:
+            self.assertEqual(self.call(url, "GET", "/manifest?project=dr")["manifest"], before["manifest"])
+            self.assertTrue(self.call(url, "GET", "/verify")["ok"])
+        finally:
+            proc3.terminate()
+            proc3.wait(timeout=10)
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":

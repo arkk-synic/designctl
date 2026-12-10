@@ -292,6 +292,54 @@ curl -s -X POST localhost:3091/merge -H "X-Design-Token: $T" \
   content anyway (`mode: "source-wins"`).
 - Objects created only on the branch are added to the target when merged.
 
+## Generations, verification and recovery
+
+### GET /generations?project=chip
+
+Milestone snapshots are the project's **generations**.
+
+```json
+{"ok":true,"project":"chip","generations":[
+  {"snapshot":"exp1","branch":"main","created_at":1796890000.0,"actor":"A","objects":3}],
+ "revisions":7,"latest_change":1796890000.0}
+```
+
+### GET /verify
+
+Integrity and storage health.
+
+```json
+{"ok":true,"store":"/path/store","problems":[],"referenced_blobs":5,"hashed_sample":5,
+ "missing_blobs":0,"corrupt_blobs":0,
+ "counts":{"projects":1,"objects":1,"revisions":3,"snapshots":1,...}}
+```
+
+`ok` is false when the SQLite integrity check fails or a referenced blob is missing/corrupt.
+
+### Backup and restore (local CLI, not HTTP)
+
+Backup and restore operate on local files and belong to the CLI on the store host:
+
+```bash
+designctl backup --to /backups/2026-12-10-1     # consistent online backup + verification
+designctl verify                                 # integrity + referenced blobs
+designctl restore --from /backups/2026-12-10-1 --to /path/new-store [--force]
+```
+
+A backup contains `design.db`, `blobs/`, and `backup-manifest.json` (counts, db sha256, verification
+report). Restore verifies the backup, copies it into the destination and verifies again; run it with
+the service stopped. A backup can be restored into a fresh store after a disk loss or accidental
+deletion.
+
+### Rolling back to a generation
+
+```bash
+designctl generations chip
+designctl rollback chip exp1 --mode commit          # main -> exp1 as new audited revisions
+designctl rollback chip exp1 --mode commit --branch feature-x
+designctl revert chip amp/netlist.scs 2             # one object to revision 2
+```
+
 ## Evidence and review
 
 ### POST /evidence
@@ -400,6 +448,10 @@ HTML page listing recent changes, snapshots and signoffs. Read-only; no token re
 | `designctl rollback` | `POST /rollback` |
 | `designctl branch create/list/close` | `POST /branch`, `GET /branches`, `POST /branch/close` |
 | `designctl merge` | `POST /merge` |
+| `designctl generations` | `GET /generations` |
+| `designctl verify` | `GET /verify` |
+| `designctl backup` | local: consistent backup + verification |
+| `designctl restore` | local: restore a backup (service stopped) |
 | `designctl checkin` | `POST /checkin` |
 | `designctl release` | `POST /lease/release` |
 | `designctl manifest` | `GET /manifest` |

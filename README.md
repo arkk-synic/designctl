@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.5.0)**. File/package objects, branch management with conflict-detecting merge, read/write/batch/revision checkouts, revert and snapshot rollback, gates, roles, lease renewal, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.6.0)**. File/package objects, branches with conflict-detecting merge, checkout/checkin modes, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -47,6 +47,9 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **Lease renewal** | `POST /lease/renew` extends a TTL while a long agent task is still running |
 | **Revert / rollback** | `revert` returns one object to an old revision as a new revision; `rollback` moves the whole project to a snapshot (commit) or materializes it (checkout) |
 | **Snapshot diff** | Compare two snapshots (objects, packages, members) to see what a milestone changed |
+| **Crash-safe** | SQLite WAL + `synchronous=FULL`; startup integrity check; survives power loss (kill -9 tested) |
+| **Backup / restore** | Consistent online backup (SQLite backup API + blobs + manifest + verification) and verified restore into a fresh store |
+| **Generations** | `GET /generations` lists milestone snapshots per project; roll back to any of them |
 | **Store GC** | Dry-run/apply garbage collection for unreferenced blobs |
 | **Audit + status** | Every write is recorded; `GET /status` reports counts, leases and store size |
 | **No license, no daemon zoo** | One Python 3.9+ process, SQLite, local files; runs on a laptop |
@@ -141,6 +144,26 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
 
+## Durability and disaster recovery
+
+- **Power loss / hard crash**: the store uses SQLite WAL with `synchronous=FULL`, and the server runs
+  `PRAGMA quick_check` on startup. A kill -9 (or power loss) leaves a consistent store; WAL is replayed
+  on the next start. `GET /verify` reports `integrity_check`, referenced-blob presence and a bounded
+  hash sample.
+- **Backup**: `designctl backup --to /path/to/backup` takes a consistent online backup (SQLite backup
+  API, no downtime), copies blobs, writes a manifest with counts + db sha256, then verifies the result.
+- **Accidental store deletion / disk loss**: `designctl restore --from <backup> --to <store> [--force]`
+  restores into a fresh directory and verifies it before the service starts.
+- **Roll back to a generation**: every snapshot is a generation. `designctl generations <project>` lists
+  them; `designctl rollback <project> <snapshot> --mode commit` moves the project (or a branch with
+  `--branch`) back to that generation as new audited revisions; `revert <project> <path> <rev>` does one
+  object.
+- **Accidental edit / wrong check-in**: `revert` (one object) or `rollback` (whole project to a snapshot)
+  — history is never rewritten, so a bad state is always recoverable.
+
+Recommended operating practice: one backup per milestone (right after `snapshot`), and before any large
+batch of agent work.
+
 ## Roles and tokens
 
 A token file may be a single plain token (admin mode) or JSON with several roles:
@@ -229,6 +252,8 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/signoff` | record a human approval/rejection |
 | GET | `/audit` | write-operation audit trail |
 | GET | `/review` | human review HTML page |
+| GET | `/generations` | list milestone snapshots (generations) | 
+| GET | `/verify` | integrity + referenced blobs + counts |
 | POST | `/revert` | revert one object to an old revision (new revision) |
 | POST | `/rollback` | move project to a snapshot (`commit`) or materialize it (`checkout`) |
 | POST | `/branch` | create a branch from main/another branch |
@@ -280,8 +305,9 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 1. ~~cellview/package objects + multi-file transactions~~ (v0.2)
 2. Virtuoso/OA-aware package detection (automatic member discovery from cellview structure)
 3. ~~branches and merge (fast-forward + conflicts)~~ (v0.5)
-4. 3-way diff and merge policies
-5. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)
+4. ~~backup/restore/verify and generation rollback~~ (v0.6)
+5. 3-way diff and merge policies
+6. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)
 4. ~~regression gate: check-in triggers verification, pass required to promote~~ (v0.2)
 5. ~~RBAC (admin/writer/reviewer/reader tokens)~~ (v0.3)
 6. notifications (chat/email) for signoff and blockers

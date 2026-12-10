@@ -48,6 +48,17 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## Durability and recovery
+
+- The store is crash-safe (SQLite WAL + synchronous=FULL). You do not need to do anything after a
+  crash; agents resume from `GET /context`.
+- **Backup before risky batches.** A human (or a trusted admin agent) should run
+  `designctl backup --to <dir>` before large multi-agent work and after each milestone snapshot.
+- **Recovery ladder**: wrong edit on one object → `revert`; wrong project state → `rollback` to the last
+  good snapshot; store damaged/deleted → stop the service and `designctl restore --from <backup>
+  --to <store>`; check health with `designctl verify`.
+- Agents must never run restore or delete store files; that is a human/admin action.
+
 ## Branches
 
 - Do risky or long experiments on a **feature branch**: `branch create <project> feature-x --from main`,

@@ -12,6 +12,11 @@ import sys
 import urllib.error
 import urllib.request
 
+# local store operations (backup/restore/verify) import the server module
+REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+if REPO not in sys.path:
+    sys.path.insert(0, REPO)
+
 URL = os.environ.get("DESIGNCTL_URL", "http://127.0.0.1:3091")
 HOME = os.path.expanduser("~")
 TOKEN_FILE = os.environ.get("DESIGNCTL_TOKEN_FILE", os.path.join(HOME, ".config/designctl/token"))
@@ -152,6 +157,21 @@ def main():
                                           "strategy": arg(rest, "--strategy")}))
         elif cmd == "leases":
             emit(call("GET", f"/leases?project={rest[0]}" if rest else "/leases"))
+        elif cmd == "generations":
+            emit(call("GET", f"/generations?project={rest[0]}"))
+        elif cmd == "verify":
+            emit(call("GET", "/verify"))
+        elif cmd == "backup":
+            import designctl as dc
+            emit(dc.backup_store(arg(rest, "--to")))
+        elif cmd == "restore":
+            import designctl as dc
+            src = arg(rest, "--from")
+            dest = arg(rest, "--to") or os.environ.get("DESIGNCTL_STORE", "")
+            if not src or not dest:
+                print("usage: designctl restore --from <backup-dir> --to <store-dir> [--force]", file=sys.stderr)
+                return 2
+            emit(dc.restore_store(src, dest, force="--force" in rest))
         elif cmd == "status":
             emit(call("GET", "/status"))
         elif cmd == "snapshot-diff":

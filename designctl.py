@@ -121,6 +121,8 @@ ROLE_RULES = {
     "/merge": {"admin", "writer"},
     "/leases": {"reader"},
     "/branches": {"reader"},
+    "/generations": {"reader"},
+    "/verify": {"reader"},
 }
 
 
@@ -139,6 +141,7 @@ def db():
     con = sqlite3.connect(DB, timeout=15)
     con.row_factory = sqlite3.Row
     con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=FULL")   # fsync on commit: survive power loss
     con.execute("PRAGMA busy_timeout=15000")
     return con
 
@@ -180,6 +183,10 @@ def init():
     con.executescript(SCHEMA)
     _ensure_migrations(con)
     con.commit()
+    ok = con.execute("PRAGMA quick_check").fetchone()[0]
+    if ok != "ok":
+        con.close()
+        raise RuntimeError(f"designctl store integrity check failed: {ok}")
     con.close()
 
 
@@ -442,6 +449,164 @@ def op_gate_get(body):
         return {"project": body["project"], "configured": False}
     return {"project": row["project"], "command": row["command"], "enabled": bool(row["enabled"]),
             "updated_at": row["updated_at"], "configured": True}
+
+
+# ---------------- backup / restore / verify ----------------
+
+def store_counts(store=None):
+    store = store or STORE
+    con = sqlite3.connect(os.path.join(store, "design.db"))
+    con.row_factory = sqlite3.Row
+    out = {}
+    for table in ("projects", "blocks", "objects", "revisions", "snapshots", "evidence", "signoffs", "gates", "branches"):
+        try:
+            out[table] = con.execute(f"SELECT count(*) FROM {table}").fetchone()[0]
+        except sqlite3.OperationalError:
+            out[table] = 0
+    con.close()
+    return out
+
+
+def verify_store(store=None, check_blobs=True):
+    """Integrity check + referenced blob check. Returns a report dict."""
+    store = store or STORE
+    db_path = os.path.join(store, "design.db")
+    require(os.path.exists(db_path), 404, f"no store database at {db_path}")
+    con = sqlite3.connect(db_path)
+    con.row_factory = sqlite3.Row
+    report = {"store": store, "ok": True, "problems": []}
+    rc = con.execute("PRAGMA integrity_check").fetchone()[0]
+    if rc != "ok":
+        report["ok"] = False
+        report["problems"].append(f"integrity_check: {rc}")
+    referenced = {}
+    for row in con.execute("SELECT r.sha, o.kind FROM revisions r JOIN objects o ON o.id=r.object_id"):
+        if not row["sha"]:
+            continue
+        referenced[row["sha"]] = row["kind"]
+    con.close()
+    blobs = os.path.join(store, "blobs")
+    missing = 0
+    bad = 0
+    checked = 0
+    if check_blobs:
+        for sha, kind in referenced.items():
+            path = os.path.join(blobs, sha[:2], sha)
+            if not os.path.exists(path):
+                missing += 1
+                if len(report["problems"]) < 50:
+                    report["problems"].append(f"missing blob {sha}")
+                continue
+            if checked < 2000:  # hash a bounded sample for big stores
+                checked += 1
+                if sha256_file(path) != sha:
+                    bad += 1
+                    if len(report["problems"]) < 50:
+                        report["problems"].append(f"corrupt blob {sha}")
+            if kind == "package":
+                try:
+                    for meta in package_load(sha).values():
+                        p2 = os.path.join(blobs, meta["sha256"][:2], meta["sha256"])
+                        if not os.path.exists(p2):
+                            missing += 1
+                except ApiError:
+                    bad += 1
+    report.update({"referenced_blobs": len(referenced), "hashed_sample": checked,
+                   "missing_blobs": missing, "corrupt_blobs": bad, "counts": store_counts(store)})
+    if missing or bad:
+        report["ok"] = False
+    return report
+
+
+def backup_store(dest=None, store=None):
+    """Consistent online backup: sqlite backup API + blobs copy + manifest + verification."""
+    import shutil
+    store = store or STORE
+    dest = dest or os.path.join(HOME, "designctl-backups", time.strftime("%Y%m%d-%H%M%S"))
+    require(not os.path.exists(os.path.join(dest, "design.db")), 409, f"backup already exists: {dest}")
+    os.makedirs(os.path.join(dest, "blobs"), exist_ok=True)
+    src = sqlite3.connect(os.path.join(store, "design.db"))
+    dst = sqlite3.connect(os.path.join(dest, "design.db"))
+    src.backup(dst)
+    dst.close()
+    src.close()
+    blob_count = 0
+    blob_bytes = 0
+    for dp, _, fns in os.walk(os.path.join(store, "blobs")):
+        for fn in fns:
+            full = os.path.join(dp, fn)
+            rel = os.path.relpath(full, os.path.join(store, "blobs"))
+            out = os.path.join(dest, "blobs", rel)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            shutil.copyfile(full, out)
+            blob_count += 1
+            blob_bytes += os.path.getsize(full)
+    manifest = {"created_at": time.time(), "source_store": os.path.abspath(store),
+                "db_sha256": sha256_file(os.path.join(dest, "design.db")),
+                "counts": store_counts(dest), "blob_files": blob_count, "blob_bytes": blob_bytes,
+                "designctl_version": "0.6"}
+    with open(os.path.join(dest, "backup-manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+    report = verify_store(dest)
+    manifest["verify"] = report
+    with open(os.path.join(dest, "backup-manifest.json"), "w", encoding="utf-8") as f:
+        json.dump(manifest, f, ensure_ascii=False, indent=1)
+    require(report["ok"], 500, f"backup verification failed: {report['problems'][:5]}")
+    return {"backup_dir": dest, "counts": manifest["counts"], "blob_files": blob_count,
+            "blob_bytes": blob_bytes, "verified": True}
+
+
+def restore_store(src, dest, force=False):
+    """Restore a backup into a store directory (service must be stopped)."""
+    import shutil
+    require(os.path.isdir(src), 404, f"backup not found: {src}")
+    require(os.path.exists(os.path.join(src, "design.db")), 404, "backup has no design.db")
+    dest = os.path.abspath(dest)
+    if os.path.exists(os.path.join(dest, "design.db")) and not force:
+        raise ApiError(409, f"destination store already exists: {dest} (pass force=true to overwrite)")
+    report = verify_store(src)
+    require(report["ok"], 500, f"backup is corrupt: {report['problems'][:5]}")
+    if force and os.path.isdir(dest):
+        shutil.rmtree(dest)
+    os.makedirs(os.path.join(dest, "blobs"), exist_ok=True)
+    shutil.copyfile(os.path.join(src, "design.db"), os.path.join(dest, "design.db"))
+    for dp, _, fns in os.walk(os.path.join(src, "blobs")):
+        for fn in fns:
+            full = os.path.join(dp, fn)
+            rel = os.path.relpath(full, os.path.join(src, "blobs"))
+            out = os.path.join(dest, "blobs", rel)
+            os.makedirs(os.path.dirname(out), exist_ok=True)
+            shutil.copyfile(full, out)
+    if os.path.exists(os.path.join(src, "backup-manifest.json")):
+        shutil.copyfile(os.path.join(src, "backup-manifest.json"),
+                        os.path.join(dest, "backup-manifest.json"))
+    after = verify_store(dest)
+    require(after["ok"], 500, f"restore verification failed: {after['problems'][:5]}")
+    return {"restored_to": dest, "counts": store_counts(dest), "verified": True}
+
+
+def op_generations(body):
+    project = body["project"]
+    con = db()
+    rows = con.execute("SELECT name,branch,created_at,actor,manifest FROM snapshots WHERE project=? ORDER BY created_at",
+                       (project,)).fetchall()
+    out = []
+    for r in rows:
+        try:
+            n = len(json.loads(r["manifest"]))
+        except (json.JSONDecodeError, TypeError):
+            n = 0
+        out.append({"snapshot": r["name"], "branch": r["branch"] or DEFAULT_BRANCH,
+                    "created_at": r["created_at"], "actor": r["actor"], "objects": n})
+    revs = con.execute("SELECT count(*) c, max(created_at) t FROM revisions r JOIN objects o ON o.id=r.object_id WHERE o.project=?",
+                       (project,)).fetchone()
+    con.close()
+    return {"project": project, "generations": out, "revisions": revs["c"],
+            "latest_change": revs["t"]}
+
+
+def op_verify(body):
+    return verify_store(body.get("store") or STORE)
 
 
 # ---------------- operations ----------------
@@ -1283,6 +1448,8 @@ ROUTES = {
     ("GET", "/branches"): op_branch_list,
     ("POST", "/branch/close"): op_branch_close,
     ("POST", "/merge"): op_merge,
+    ("GET", "/generations"): op_generations,
+    ("GET", "/verify"): op_verify,
 }
 
 GET_MAP = {
@@ -1291,6 +1458,8 @@ GET_MAP = {
     "/status": op_status,
     "/leases": op_leases,
     "/branches": op_branch_list,
+    "/generations": op_generations,
+    "/verify": op_verify,
     "/manifest": op_manifest,
     "/history": op_history,
     "/diff": op_diff,
@@ -1300,7 +1469,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.5"
+    server_version = "designctl/0.6"
 
     def log_message(self, *a):
         pass
