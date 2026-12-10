@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.4.0)**. File and package objects, read/write/batch/revision checkouts, unchanged no-op check-in, revert and snapshot rollback, gates, roles, lease renewal, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.5.0)**. File/package objects, branch management with conflict-detecting merge, read/write/batch/revision checkouts, revert and snapshot rollback, gates, roles, lease renewal, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -42,6 +42,8 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **Machine context** | `GET /context` returns a compact state bundle for an LLM (objects, leases, snapshots, evidence) |
 | **Human review** | `/review?project=...` HTML page: changes, snapshots, signoffs; `POST /signoff` records approval |
 | **Role-based tokens** | `admin / writer / reviewer / reader` tokens; agents write, humans review/sign, observers read |
+| **Branches** | Create feature branches from main; per-branch heads, checkouts, revisions and snapshots happen in parallel with main |
+| **Merge with conflicts** | Fast-forward when only the branch changed; both-sides changes are reported as conflicts (or `strategy=source`) |
 | **Lease renewal** | `POST /lease/renew` extends a TTL while a long agent task is still running |
 | **Revert / rollback** | `revert` returns one object to an old revision as a new revision; `rollback` moves the whole project to a snapshot (commit) or materializes it (checkout) |
 | **Snapshot diff** | Compare two snapshots (objects, packages, members) to see what a milestone changed |
@@ -182,6 +184,26 @@ $CLI rollback chip exp1 --mode checkout      # materialize the snapshot elsewher
 $CLI leases chip                              # who holds what
 ```
 
+## Branches and merge
+
+```bash
+$CLI branch create chip feature-x --from main --actor A
+$CLI checkout chip amp/netlist.scs --actor A --ticket F1 --branch feature-x
+$CLI checkin  chip amp/netlist.scs --actor A --ticket F1 --branch feature-x --base 2 -m "experiment"
+$CLI snapshot chip feature-x-v1 --actor A --branch feature-x
+
+$CLI merge chip feature-x --target main --actor A -m "merge feature-x"
+# conflict when both main and the branch changed the same object:
+#   409 merge conflicts: amp/netlist.scs (pass strategy=source to take the branch content)
+$CLI merge chip feature-x --target main --strategy source --actor A
+$CLI branch close chip feature-x --status merged
+```
+
+Branch semantics: a branch starts with a copy of the base branch heads; check-in on a branch only moves
+that branch; main is never touched until you merge. Snapshots record their branch. Merges are
+fast-forward when only the branch moved, and refuse (409) when both sides changed the same object
+unless you choose `strategy=source`.
+
 ## API overview
 
 All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API.md](docs/API.md).
@@ -190,7 +212,7 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 |---|---|---|
 | POST | `/project` | create project |
 | POST | `/block` | create block |
-| POST | `/checkout` | checkout: `mode=read/write`, `rev=N`, `paths=[...]` batch |
+| POST | `/checkout` | checkout: `mode=read/write`, `rev=N`, `paths=[...]` batch, `branch` |
 | POST | `/checkin` | commit a new revision (`base_rev` required) |
 | POST | `/lease/release` | drop a lease |
 | POST | `/lease/renew` | extend a lease TTL |
@@ -209,6 +231,10 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | GET | `/review` | human review HTML page |
 | POST | `/revert` | revert one object to an old revision (new revision) |
 | POST | `/rollback` | move project to a snapshot (`commit`) or materialize it (`checkout`) |
+| POST | `/branch` | create a branch from main/another branch |
+| GET | `/branches` | list branches with status and committed object counts |
+| POST | `/branch/close` | mark a branch merged/closed |
+| POST | `/merge` | merge a branch into main (fast-forward, conflicts, `strategy=source`) |
 | GET | `/leases` | active leases (path, holder, ticket, expiry) |
 | POST | `/gc` | unreferenced-blob garbage collection (dry-run by default) |
 | GET | `/health` | liveness |
@@ -253,8 +279,9 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 
 1. ~~cellview/package objects + multi-file transactions~~ (v0.2)
 2. Virtuoso/OA-aware package detection (automatic member discovery from cellview structure)
-3. branches, 3-way diff, merge policies
-4. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)
+3. ~~branches and merge (fast-forward + conflicts)~~ (v0.5)
+4. 3-way diff and merge policies
+5. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)
 4. ~~regression gate: check-in triggers verification, pass required to promote~~ (v0.2)
 5. ~~RBAC (admin/writer/reviewer/reader tokens)~~ (v0.3)
 6. notifications (chat/email) for signoff and blockers

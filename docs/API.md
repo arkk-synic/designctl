@@ -59,9 +59,10 @@ Acquires a lease on `project:path` and materializes the current revision at
 `<store>/workspaces/<ticket>/<path>`.
 
 Fields: `project`, `actor`, `ticket`, `ttl` (seconds, default 900), `mode` (`read` or `write`),
-`rev` (optional revision to materialize), `create` (bool; write mode only), `kind` (`file` or
-`package`; write/create only), `force` (overwrite a dirty workspace when checking out an old revision),
-`paths` (batch mode: list of `"path"` strings or `{path, create, kind, rev, force}` objects).
+`rev` (optional revision to materialize), `branch` (default `main`), `create` (bool; write mode only),
+`kind` (`file` or `package`; write/create only), `force` (overwrite a dirty workspace when checking out
+an old revision), `paths` (batch mode: list of `"path"` strings or
+`{path, create, kind, rev, force, branch}` objects).
 
 Semantics:
 
@@ -73,6 +74,8 @@ Semantics:
   conflicts, leases acquired by the same call are released and the request fails with `409`.
 - The response reports `checked_out_rev` and `current_rev` separately — check in against `current_rev`
   (`base_rev`) even when you checked out an old revision.
+- `branch` selects the branch head; leases are per (object, branch), so the same object can be edited on
+  `main` and on a feature branch at the same time.
 
 For a `package`, `path` is a workspace directory; checkout materializes every member of the selected
 revision into it.
@@ -96,7 +99,7 @@ Re-checkout by the same `actor`+`ticket` renews the lease. A different actor/tic
 ### POST /checkin
 
 Fields: `project`, `path`, `actor`, `ticket`, `base_rev` (required unless `force`), `message`,
-`workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
+`branch` (default `main`), `workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
 
 ```bash
 curl -s -X POST localhost:3091/checkin -H "X-Design-Token: $T" \
@@ -184,18 +187,18 @@ curl -s -X POST localhost:3091/rollback -H "X-Design-Token: $T" \
 
 ### POST /snapshot
 
-Immutable `path -> {rev, sha256, kind}` manifest for the whole project.
+Immutable `path -> {rev, sha256, kind}` manifest for one branch (default `main`).
 
 ```bash
 curl -s -X POST localhost:3091/snapshot -H "X-Design-Token: $T" \
-  -d '{"project":"chip","name":"exp1","actor":"A"}'
-# {"ok":true,"snapshot":"exp1","id":"snap-...","objects":1,"uncommitted_leases":[]}
+  -d '{"project":"chip","name":"exp1","actor":"A","branch":"feature-x"}'
+# {"ok":true,"snapshot":"exp1","branch":"feature-x","objects":1,"uncommitted_leases":[]}
 ```
 
 `uncommitted_leases` is non-empty when work areas are dirty; the snapshot still captures committed
 revisions only.
 
-### GET /manifest?project=chip[&snapshot=exp1][&expand=1]
+### GET /manifest?project=chip[&branch=feature-x][&snapshot=exp1][&expand=1]
 
 ```json
 {"ok":true,"project":"chip","manifest":{"amp/netlist.scs":{"rev":2,"sha256":"...","kind":"file"},
@@ -239,6 +242,55 @@ For package objects, diff returns member sets instead:
  "added":["layout.oa"],"removed":[],"changed":["netlist.scs"],
  "details":[{"path":"netlist.scs","kind":"text","diff":"..."}]}
 ```
+
+## Branches and merge
+
+### POST /branch
+
+Create a branch starting from a copy of the base branch heads (`from` defaults to `main`).
+
+```bash
+curl -s -X POST localhost:3091/branch -H "X-Design-Token: $T" \
+  -d '{"project":"chip","name":"feature-x","from":"main","actor":"A"}'
+# {"ok":true,"branch":"feature-x","from":"main","objects":1}
+```
+
+Branch names are unique per project and cannot be `main`. A branch records its base heads
+(`branch_bases`), which is what merge uses to tell "only the branch changed" from a conflict.
+
+### GET /branches?project=chip
+
+```json
+{"ok":true,"project":"chip","branches":[
+ {"name":"feature-x","base_branch":"main","status":"active","committed_objects":2}]}
+```
+
+### POST /branch/close
+
+```bash
+curl -s -X POST localhost:3091/branch/close -H "X-Design-Token: $T" \
+  -d '{"project":"chip","name":"feature-x","status":"merged","actor":"A"}'
+```
+
+`status` is `merged` or `closed`; the branch and its revisions stay in the store.
+
+### POST /merge
+
+Merge `source` into `target` (default `main`).
+
+```bash
+curl -s -X POST localhost:3091/merge -H "X-Design-Token: $T" \
+  -d '{"project":"chip","source":"feature-x","target":"main","actor":"A","ticket":"T1","message":"merge"}'
+# {"ok":true,"source":"feature-x","target":"main",
+#  "merged":[{"path":"amp/netlist.scs","rev":6,"sha256":"...","mode":"fast-forward"}],
+#  "skipped":[],"conflicts":[]}
+```
+
+- **fast-forward**: the target head still equals the branch base → new target revisions take the branch content.
+- **conflict**: both the target and the branch changed the same object since the branch base → `409`
+  with the conflicting paths and nothing is written. Pass `"strategy": "source"` to take the branch
+  content anyway (`mode: "source-wins"`).
+- Objects created only on the branch are added to the target when merged.
 
 ## Evidence and review
 
@@ -346,7 +398,8 @@ HTML page listing recent changes, snapshots and signoffs. Read-only; no token re
 | `designctl checkout-many` | `POST /checkout` with `paths` |
 | `designctl revert` | `POST /revert` |
 | `designctl rollback` | `POST /rollback` |
-| `designctl leases` | `GET /leases` |
+| `designctl branch create/list/close` | `POST /branch`, `GET /branches`, `POST /branch/close` |
+| `designctl merge` | `POST /merge` |
 | `designctl checkin` | `POST /checkin` |
 | `designctl release` | `POST /lease/release` |
 | `designctl manifest` | `GET /manifest` |

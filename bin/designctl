@@ -70,7 +70,8 @@ def main():
         elif cmd == "checkout":
             body = {"project": rest[0], "path": rest[1], "actor": actor, "ticket": ticket,
                     "create": "--create" in rest, "kind": arg(rest, "--kind", "file"),
-                    "mode": "read" if "--read" in rest else "write", "ttl": int(arg(rest, "--ttl", 900))}
+                    "mode": "read" if "--read" in rest else "write", "ttl": int(arg(rest, "--ttl", 900)),
+                    "branch": arg(rest, "--branch", "main")}
             if arg(rest, "--rev"):
                 body["rev"] = int(arg(rest, "--rev"))
             emit(call("POST", "/checkout", body))
@@ -78,28 +79,35 @@ def main():
             paths = [p for p in rest[2:] if not p.startswith("--")]
             emit(call("POST", "/checkout", {"project": rest[0], "actor": actor, "ticket": rest[1],
                                             "paths": paths, "mode": "read" if "--read" in rest else "write",
+                                            "branch": arg(rest, "--branch", "main"),
                                             "ttl": int(arg(rest, "--ttl", 900))}))
         elif cmd == "checkin":
             base = arg(rest, "--base")
             body = {"project": rest[0], "path": rest[1], "actor": actor, "ticket": ticket,
                     "message": msg, "base_rev": int(base) if base is not None else None,
-                    "force": "--force" in rest}
+                    "force": "--force" in rest,
+                    "branch": arg(rest, "--branch", "main")}
             if "--no-gate" in rest:
                 body["gate"] = False
             if arg(rest, "--gate-timeout"):
                 body["gate_timeout"] = int(arg(rest, "--gate-timeout"))
             emit(call("POST", "/checkin", body))
         elif cmd == "release":
-            emit(call("POST", "/lease/release", {"project": rest[0], "path": rest[1], "actor": actor}))
+            emit(call("POST", "/lease/release", {"project": rest[0], "path": rest[1], "actor": actor,
+                                                "branch": arg(rest, "--branch", "main")}))
         elif cmd == "renew":
             emit(call("POST", "/lease/renew", {"project": rest[0], "path": rest[1], "actor": actor,
-                                                "ticket": ticket, "ttl": int(arg(rest, "--ttl", 900))}))
+                                                "ticket": ticket, "ttl": int(arg(rest, "--ttl", 900)),
+                                                "branch": arg(rest, "--branch", "main")}))
         elif cmd == "manifest":
             extra = "&expand=1" if "--expand" in rest else ""
-            emit(call("GET", f"/manifest?project={rest[0]}" + (f"&snapshot={arg(rest, '--snapshot')}" if arg(rest, "--snapshot") else "") + extra))
+            branch = arg(rest, "--branch")
+            bq = f"&branch={branch}" if branch else ""
+            emit(call("GET", f"/manifest?project={rest[0]}" + (f"&snapshot={arg(rest, '--snapshot')}" if arg(rest, "--snapshot") else "") + bq + extra))
         elif cmd == "snapshot":
             emit(call("POST", "/snapshot", {"project": rest[0], "name": rest[1], "actor": actor,
-                                            "require_gate": "--require-gate" in rest}))
+                                            "require_gate": "--require-gate" in rest,
+                                            "branch": arg(rest, "--branch", "main")}))
         elif cmd == "restore":
             emit(call("POST", "/restore", {"project": rest[0], "name": rest[1], "dest": arg(rest, "--dest")}))
         elif cmd == "history":
@@ -116,13 +124,32 @@ def main():
             emit(call("GET", f"/context?project={rest[0]}"))
         elif cmd == "revert":
             emit(call("POST", "/revert", {"project": rest[0], "path": rest[1], "rev": int(rest[2]),
-                                          "actor": actor, "ticket": ticket, "message": msg}))
+                                          "actor": actor, "ticket": ticket, "message": msg,
+                                          "branch": arg(rest, "--branch", "main")}))
         elif cmd == "rollback":
             emit(call("POST", "/rollback", {"project": rest[0], "name": rest[1],
                                             "mode": arg(rest, "--mode", "commit"),
                                             "actor": actor, "ticket": ticket,
                                             "force": "--force" in rest,
                                             "dest": arg(rest, "--dest")}))
+        elif cmd == "branch":
+            if rest and rest[0] == "create":
+                emit(call("POST", "/branch", {"project": rest[1], "name": rest[2],
+                                              "from": arg(rest, "--from", "main"), "actor": actor,
+                                              "description": msg}))
+            elif rest and rest[0] == "list":
+                emit(call("GET", f"/branches?project={rest[1]}"))
+            elif rest and rest[0] == "close":
+                emit(call("POST", "/branch/close", {"project": rest[1], "name": rest[2],
+                                                    "status": arg(rest, "--status", "closed"), "actor": actor}))
+            else:
+                print("usage: designctl branch create|list|close ...", file=sys.stderr)
+                return 2
+        elif cmd == "merge":
+            emit(call("POST", "/merge", {"project": rest[0], "source": rest[1],
+                                          "target": arg(rest, "--target", "main"),
+                                          "actor": actor, "ticket": ticket, "message": msg,
+                                          "strategy": arg(rest, "--strategy")}))
         elif cmd == "leases":
             emit(call("GET", f"/leases?project={rest[0]}" if rest else "/leases"))
         elif cmd == "status":

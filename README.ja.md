@@ -8,7 +8,7 @@ designctl は、複数の AI エージェントが同じチッププロジェク
 
 Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
 
-ステータス: **MVP (v0.4.0)**。ファイル/パッケージオブジェクト、読み取り/書き込み/バッチ/リビジョン指定チェックアウト、無変更チェックインの no-op、revert とスナップショットロールバック、ゲート、ロール、リース更新、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+ステータス: **MVP (v0.5.0)**。ファイル/パッケージオブジェクト、競合検出付きブランチ管理とマージ、読み取り/書き込み/バッチ/リビジョン指定チェックアウト、revert とスナップショットロールバック、ゲート、ロール、リース更新、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
 
 ## なぜ必要か
 
@@ -42,6 +42,8 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **マシンコンテキスト** | `GET /context` が LLM 向けの簡潔な状態バンドルを返す |
 | **人間レビュー** | `/review?project=...` の HTML ページ（変更・スナップショット・サインオフ）。`POST /signoff` で承認記録 |
 | **ロール別トークン** | `admin / writer / reviewer / reader`。エージェントは書き込み、人間はレビュー/承認、観測者は読み取り |
+| **ブランチ** | main からフィーチャーブランチを作成。ブランチごとのヘッド・チェックアウト・リビジョン・スナップショットが main と並行 |
+| **競合検出マージ** | ブランチ側だけ変更なら fast-forward。両側変更は競合として報告（`strategy=source` も可） |
 | **リース更新** | `POST /lease/renew` で長時間タスク中の TTL を延長 |
 | **revert / ロールバック** | `revert` は 1 オブジェクトを旧リビジョンへ（新リビジョン作成）。`rollback` はプロジェクトをスナップショットへ（commit/checkout） |
 | **スナップショット diff** | 2 つのスナップショット（オブジェクト/パッケージ/メンバー）を比較 |
@@ -173,6 +175,23 @@ $CLI rollback chip exp1 --mode checkout
 $CLI leases chip
 ```
 
+## ブランチとマージ
+
+```bash
+$CLI branch create chip feature-x --from main --actor A
+$CLI checkout chip amp/netlist.scs --actor A --ticket F1 --branch feature-x
+$CLI checkin  chip amp/netlist.scs --actor A --ticket F1 --branch feature-x --base 2 -m "experiment"
+$CLI snapshot chip feature-x-v1 --actor A --branch feature-x
+
+$CLI merge chip feature-x --target main --actor A -m "merge feature-x"
+$CLI merge chip feature-x --target main --strategy source --actor A
+$CLI branch close chip feature-x --status merged
+```
+
+ブランチは基準ブランチのヘッドをコピーして開始します。ブランチへのチェックインはそのブランチだけを進め、
+main はマージするまで変わりません。スナップショットは所属ブランチを記録します。マージはブランチ側のみ変更なら
+fast-forward、両側が同じオブジェクトを変更した場合は 409（`strategy=source` で解決可能）です。
+
 ## API 概要
 
 すべて JSON。認証: ヘッダー `X-Design-Token`。詳細は [docs/API.md](docs/API.md)。
@@ -181,7 +200,7 @@ $CLI leases chip
 |---|---|---|
 | POST | `/project` | プロジェクト作成 |
 | POST | `/block` | ブロック作成 |
-| POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` バッチ |
+| POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` バッチ、`branch` |
 | POST | `/checkin` | 新リビジョン確定（`base_rev` 必須） |
 | POST | `/lease/release` | リース解放 |
 | POST | `/lease/renew` | リース TTL 延長 |
@@ -200,6 +219,10 @@ $CLI leases chip
 | GET | `/review` | 人間用レビュー HTML |
 | POST | `/revert` | 1 オブジェクトを旧リビジョンへ（新リビジョン） |
 | POST | `/rollback` | プロジェクトをスナップショットへ（commit/checkout） |
+| POST | `/branch` | main/他ブランチからブランチ作成 |
+| GET | `/branches` | ブランチ一覧（状態・コミット数） |
+| POST | `/branch/close` | ブランチを merged/closed に |
+| POST | `/merge` | ブランチを main へマージ（fast-forward/競合/strategy=source） |
 | GET | `/leases` | 有効リース一覧 |
 | POST | `/gc` | 未参照 blob の GC（既定 dry-run） |
 | GET | `/health` | ヘルスチェック |
@@ -244,8 +267,9 @@ $DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
 
 1. ~~セルビュー/パッケージオブジェクト + 複数ファイルトランザクション~~ (v0.2)
 2. Virtuoso/OA 対応のパッケージ自動検出（セルビュー構造からメンバーを自動認識）
-3. ブランチ、3-way diff、マージポリシー
-4. ~~チェックイン/アウトのモード、revert とスナップショットロールバック~~ (v0.4)
+3. ~~ブランチとマージ（fast-forward + 競合）~~ (v0.5)
+4. 3-way diff とマージポリシー
+5. ~~チェックイン/アウトのモード、revert とスナップショットロールバック~~ (v0.4)
 4. ~~回帰ゲート: チェックインが検証を起動し、合格必須で昇格~~ (v0.2)
 5. ~~RBAC（admin/writer/reviewer/reader トークン）~~ (v0.3)
 6. 通知（チャット/メール）でサインオフとブロッカーを通知

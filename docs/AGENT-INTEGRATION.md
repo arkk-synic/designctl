@@ -48,6 +48,17 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## Branches
+
+- Do risky or long experiments on a **feature branch**: `branch create <project> feature-x --from main`,
+  then `checkout ... --branch feature-x`, `checkin ... --branch feature-x`.
+- Main is untouched until you merge. Leases are per (object, branch), so main work can continue in parallel.
+- Merge with `merge <project> feature-x --target main`. Fast-forward means main had not changed that
+  object; a `409 merge conflicts` means both sides changed the same object — report it to a human (or use
+  `--strategy source` only when explicitly asked to take the branch content).
+- Snapshot a branch before merging (`snapshot ... --branch feature-x`) so the merge can be rolled back.
+- Close the branch with `branch close <project> feature-x --status merged` after a successful merge.
+
 ## Packages and gates
 
 - A cellview or other multi-file object is a **package**: checkout the directory, edit members, check

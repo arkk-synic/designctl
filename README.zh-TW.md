@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.4.0)**。檔案/套件物件、唯讀/寫入/批量/指定版本 checkout、未變更 no-op checkin、revert 與快照回滾、門檻、角色、租約續期、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.5.0)**。檔案/套件物件、含衝突偵測的分支管理與合併、唯讀/寫入/批量/指定版本 checkout、revert 與快照回滾、門檻、角色、租約續期、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -42,6 +42,8 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **機器上下文** | `GET /context` 回傳精簡狀態包（物件、租約、快照、證據）給 LLM |
 | **人類審查** | `/review?project=...` HTML 頁面：變更、快照、簽核；`POST /signoff` 記錄核准 |
 | **角色化 token** | `admin / writer / reviewer / reader`；代理寫入、人類審查/簽核、觀察者唯讀 |
+| **分支** | 從 main 開分支；分支各自擁有 head、checkout、版本、快照，與 main 並行 |
+| **衝突偵測合併** | 只有分支變更時 fast-forward；兩邊都改同一物件時回報衝突（可用 `strategy=source`） |
 | **租約續期** | `POST /lease/renew` 讓長時間任務延長 TTL |
 | **revert / 回滾** | `revert` 把單一物件退回舊版本（產生新版本）；`rollback` 把專案退回快照（commit/checkout） |
 | **快照 diff** | 比較兩個快照（物件/套件/成員）的差異 |
@@ -173,6 +175,23 @@ $CLI rollback chip exp1 --mode checkout
 $CLI leases chip
 ```
 
+## 分支與合併
+
+```bash
+$CLI branch create chip feature-x --from main --actor A
+$CLI checkout chip amp/netlist.scs --actor A --ticket F1 --branch feature-x
+$CLI checkin  chip amp/netlist.scs --actor A --ticket F1 --branch feature-x --base 2 -m "experiment"
+$CLI snapshot chip feature-x-v1 --actor A --branch feature-x
+
+$CLI merge chip feature-x --target main --actor A -m "merge feature-x"
+$CLI merge chip feature-x --target main --strategy source --actor A
+$CLI branch close chip feature-x --status merged
+```
+
+分支會從基準分支的 head 複製開始；分支上的 checkin 只推進該分支，main 在合併前不受影響。
+快照會記錄所屬分支。合併時若只有分支變更則 fast-forward；兩邊都改同一物件則 409，
+除非指定 `strategy=source`。
+
 ## API 概覽
 
 全部 JSON；認證標頭 `X-Design-Token`。完整參考：[docs/API.md](docs/API.md)。
@@ -181,7 +200,7 @@ $CLI leases chip
 |---|---|---|
 | POST | `/project` | 建立專案 |
 | POST | `/block` | 建立 block |
-| POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` 批量 |
+| POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` 批量、`branch` |
 | POST | `/checkin` | 提交新版本（必須帶 `base_rev`） |
 | POST | `/lease/release` | 釋放租約 |
 | POST | `/lease/renew` | 延長租約 TTL |
@@ -200,6 +219,10 @@ $CLI leases chip
 | GET | `/review` | 人類審查 HTML |
 | POST | `/revert` | 單一物件退回舊版本（產生新版本） |
 | POST | `/rollback` | 專案退回快照（commit/checkout） |
+| POST | `/branch` | 從 main/其他分支建立分支 |
+| GET | `/branches` | 分支列表（狀態、已提交物件數） |
+| POST | `/branch/close` | 分支標記 merged/closed |
+| POST | `/merge` | 分支合併到 main（fast-forward/衝突/strategy=source） |
 | GET | `/leases` | 活躍租約列表 |
 | POST | `/gc` | 未被引用 blob 回收（預設 dry-run） |
 | GET | `/health` | 健康檢查 |
@@ -244,8 +267,9 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 
 1. ~~cellview/套件物件 + 多檔案交易~~ (v0.2)
 2. Virtuoso/OA 感知的套件自動辨識（依 cellview 結構自動找成員）
-3. 分支、3-way diff、合併策略
-4. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)
+3. ~~分支與合併（fast-forward + 衝突）~~ (v0.5)
+4. 3-way diff 與合併策略
+5. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)
 4. ~~回歸門檻：checkin 觸發驗證，通過才能晉升~~ (v0.2)
 5. ~~RBAC（admin/writer/reviewer/reader token）~~ (v0.3)
 6. 通知（聊天/郵件）用於簽核與阻塞

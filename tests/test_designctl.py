@@ -506,6 +506,136 @@ class CheckoutRollbackTest(unittest.TestCase):
                                                              "actor": "A"})["ok"])
 
 
+class BranchTest(unittest.TestCase):
+    """Branch creation, branch checkout/checkin, branch snapshots and merge."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-br-")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN="tok", DESIGNCTL_PORT=str(cls.port))
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": "tok"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def ws(self, ticket, path):
+        return os.path.join(self.tmp.name, "store", "workspaces", ticket, path)
+
+    def write(self, ticket, path, content):
+        full = self.ws(ticket, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(content)
+
+    def test_branches(self):
+        self.assertTrue(self.call("POST", "/project", {"name": "br", "actor": "t"})["ok"])
+        # main revision 1
+        self.assertTrue(self.call("POST", "/checkout", {"project": "br", "path": "a.scs", "actor": "A",
+                                                        "ticket": "M1", "create": True})["ok"])
+        self.write("M1", "a.scs", "v1\n")
+        r = self.call("POST", "/checkin", {"project": "br", "path": "a.scs", "actor": "A", "ticket": "M1",
+                                           "base_rev": 0})
+        self.assertTrue(r["ok"])
+        main_sha = r["sha256"]
+
+        # create branch from main
+        r = self.call("POST", "/branch", {"project": "br", "name": "feature", "actor": "A"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["from"], "main")
+        branches = self.call("GET", "/branches?project=br")["branches"]
+        self.assertEqual([b["name"] for b in branches], ["feature"])
+        self.assertEqual(branches[0]["status"], "active")
+
+        # branch checkout starts from main head; checkin on branch does not touch main
+        r = self.call("POST", "/checkout", {"project": "br", "path": "a.scs", "actor": "A",
+                                            "ticket": "F1", "branch": "feature"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["branch"], "feature")
+        self.assertEqual(r["rev"], 1)
+        self.write("F1", "a.scs", "v1+v2\n")
+        r = self.call("POST", "/checkin", {"project": "br", "path": "a.scs", "actor": "A", "ticket": "F1",
+                                           "base_rev": 1, "branch": "feature"})
+        self.assertTrue(r["ok"], r)
+        f_sha = r["sha256"]
+        self.assertEqual(r["rev"], 2)
+        main = self.call("GET", "/manifest?project=br")
+        feat = self.call("GET", "/manifest?project=br&branch=feature")
+        self.assertEqual(main["manifest"]["a.scs"]["sha256"], main_sha)
+        self.assertEqual(feat["manifest"]["a.scs"]["sha256"], f_sha)
+
+        # branch snapshots are branch-specific
+        self.assertTrue(self.call("POST", "/snapshot", {"project": "br", "name": "f1", "actor": "A",
+                                                        "branch": "feature"})["ok"])
+        s = self.call("GET", "/manifest?project=br&snapshot=f1")
+        self.assertEqual(s["branch"], "feature")
+        self.assertEqual(s["manifest"]["a.scs"]["sha256"], f_sha)
+
+        # fast-forward merge feature -> main
+        r = self.call("POST", "/merge", {"project": "br", "source": "feature", "target": "main",
+                                         "actor": "A", "ticket": "MG", "message": "merge feature"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(r["merged"]), 1)
+        self.assertEqual(r["merged"][0]["mode"], "fast-forward")
+        self.assertEqual(self.call("GET", "/manifest?project=br")["manifest"]["a.scs"]["sha256"], f_sha)
+
+        # close branch
+        r = self.call("POST", "/branch/close", {"project": "br", "name": "feature", "status": "merged"})
+        self.assertTrue(r["ok"])
+        self.assertEqual(self.call("GET", "/branches?project=br")["branches"][0]["status"], "merged")
+
+        # conflict: branch and main both change the same object
+        self.assertTrue(self.call("POST", "/branch", {"project": "br", "name": "f2", "actor": "A"})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "br", "path": "a.scs", "actor": "A",
+                                                        "ticket": "F2", "branch": "f2"})["ok"])
+        self.write("F2", "a.scs", "v1+v2+f2\n")
+        self.assertTrue(self.call("POST", "/checkin", {"project": "br", "path": "a.scs", "actor": "A",
+                                                       "ticket": "F2", "base_rev": 2, "branch": "f2"})["ok"])
+        self.assertTrue(self.call("POST", "/checkout", {"project": "br", "path": "a.scs", "actor": "A",
+                                                        "ticket": "M2"})["ok"])
+        self.write("M2", "a.scs", "v1+v2+main\n")
+        self.assertTrue(self.call("POST", "/checkin", {"project": "br", "path": "a.scs", "actor": "A",
+                                                       "ticket": "M2", "base_rev": 2})["ok"])
+        r = self.call("POST", "/merge", {"project": "br", "source": "f2", "target": "main",
+                                         "actor": "A", "ticket": "MG"})
+        self.assertEqual(r["http"], 409)
+        self.assertIn("merge conflicts", r["error"])
+        r = self.call("POST", "/merge", {"project": "br", "source": "f2", "target": "main",
+                                         "actor": "A", "ticket": "MG", "strategy": "source"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["merged"][0]["mode"], "source-wins")
+
+        # branch checkout after merge sees merged content
+        r = self.call("POST", "/checkout", {"project": "br", "path": "a.scs", "actor": "B",
+                                            "ticket": "R1", "mode": "read", "branch": "f2"})
+        self.assertTrue(r["ok"])
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
