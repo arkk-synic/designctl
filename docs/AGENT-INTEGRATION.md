@@ -36,6 +36,17 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## Packages and gates
+
+- A cellview or other multi-file object is a **package**: checkout the directory, edit members, check
+  in once. The revision is atomic; `diff` shows added/removed/changed members; `restore` verifies every
+  member hash.
+- If the project has a **gate**, check-in runs it automatically. A gate must print one JSON line
+  (`{"pass": ..., "metrics": ...}`); a failure means no revision is created. Treat gate evidence as
+  part of your report, and never claim "verified" without it.
+- Milestone snapshots can be promoted with `--require-gate`, which enforces a passing gate after the
+  latest change.
+
 ## Conflict handling pseudo-code
 
 ```python

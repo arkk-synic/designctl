@@ -18,6 +18,7 @@ import json
 import os
 import re
 import sqlite3
+import subprocess
 import threading
 import time
 import uuid
@@ -52,6 +53,7 @@ CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, 
   target TEXT, detail TEXT);
 CREATE TABLE IF NOT EXISTS signoffs(id TEXT PRIMARY KEY, project TEXT, snapshot TEXT, actor TEXT, decision TEXT,
   note TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS gates(project TEXT PRIMARY KEY, command TEXT, enabled INTEGER DEFAULT 0, updated_at REAL);
 """
 
 
@@ -117,6 +119,58 @@ def blob_get(sha):
     return os.path.join(BLOBS, sha[:2], sha)
 
 
+PKG_FORMAT = "designctl-package-v1"
+PKG_IGNORE_DIRS = {".git", "__pycache__", ".designctl"}
+PKG_IGNORE_FILES = {".DS_Store"}
+
+
+def package_scan(root):
+    """Hash every file under root; return {relpath: {sha256, size}}."""
+    members = {}
+    for dp, dns, fns in os.walk(root):
+        dns[:] = sorted(d for d in dns if d not in PKG_IGNORE_DIRS)
+        for fn in sorted(fns):
+            if fn in PKG_IGNORE_FILES or fn.endswith(".pyc"):
+                continue
+            full = os.path.join(dp, fn)
+            if not os.path.isfile(full):
+                continue
+            rel = os.path.relpath(full, root).replace(os.sep, "/")
+            sha, size = blob_put(full)
+            members[rel] = {"sha256": sha, "size": size}
+    return members
+
+
+def package_store(root):
+    """Store a package snapshot; return (manifest_sha, total_size, members)."""
+    members = package_scan(root)
+    tmp = os.path.join(STORE, ".pkgtmp." + uuid.uuid4().hex[:8])
+    with open(tmp, "w", encoding="utf-8") as f:
+        json.dump({"format": PKG_FORMAT, "members": members}, f, sort_keys=True, ensure_ascii=False)
+    sha, size = blob_put(tmp)
+    os.unlink(tmp)
+    return sha, sum(m["size"] for m in members.values()), members
+
+
+def package_load(sha):
+    raw = open(blob_get(sha), encoding="utf-8").read()
+    data = json.loads(raw)
+    require(data.get("format") == PKG_FORMAT, 500, "corrupt package manifest")
+    return data["members"]
+
+
+def package_materialize(sha, dest):
+    members = package_load(sha)
+    for rel, meta in members.items():
+        out = os.path.join(dest, rel)
+        os.makedirs(os.path.dirname(out) or dest, exist_ok=True)
+        src = blob_get(meta["sha256"])
+        require(os.path.exists(src), 500, f"blob missing for {rel}")
+        import shutil
+        shutil.copyfile(src, out)
+    return members
+
+
 def new_id(prefix):
     return prefix + "-" + uuid.uuid4().hex[:12]
 
@@ -149,6 +203,86 @@ def active_lease(con, obj_id):
         con.commit()
         return None
     return r
+
+
+# ---------------- gates ----------------
+
+def gate_config(con, project):
+    row = con.execute("SELECT command, enabled FROM gates WHERE project=?", (project,)).fetchone()
+    return row if row and row["command"] else None
+
+
+def run_gate(con, project, actor, ticket, body, src):
+    """Run the project gate command; return result dict or None when no gate applies."""
+    if body.get("gate") is False:
+        return None
+    row = gate_config(con, project)
+    if not row or not row["enabled"]:
+        return None
+    require(row["command"].strip() != "", 409, "gate command is empty")
+    timeout = int(body.get("gate_timeout") or 300)
+    cwd = src if os.path.isdir(src) else os.path.dirname(src)
+    env = dict(os.environ, DESIGNCTL_PROJECT=project, DESIGNCTL_ACTOR=actor or "",
+               DESIGNCTL_TICKET=ticket or "", DESIGNCTL_WORKSPACE=cwd)
+    started = time.time()
+    reason = ""
+    try:
+        r = subprocess.run(row["command"], shell=True, cwd=cwd, env=env,
+                           capture_output=True, text=True, timeout=timeout)
+        stdout, stderr, rc = r.stdout, r.stderr, r.returncode
+    except subprocess.TimeoutExpired:
+        stdout, stderr, rc = "", "timeout", 124
+        reason = f"gate timeout after {timeout}s"
+    except Exception as exc:
+        stdout, stderr, rc = "", str(exc), 125
+        reason = f"gate error: {exc}"
+    result = None
+    if not reason:
+        try:
+            parsed = json.loads(stdout.strip().splitlines()[-1]) if stdout.strip() else {}
+            if isinstance(parsed, dict) and "pass" in parsed:
+                result = {"pass": bool(parsed.get("pass")), "metrics": parsed.get("metrics"),
+                          "artifacts": parsed.get("artifacts"), "notes": parsed.get("notes")}
+                if not result["pass"]:
+                    reason = str(parsed.get("reason") or parsed.get("notes") or "gate returned pass=false")
+            else:
+                reason = 'gate output is not {"pass": ...} JSON'
+        except (json.JSONDecodeError, ValueError):
+            reason = "gate output is not JSON"
+    if result is None:
+        result = {"pass": False, "reason": reason or "gate failed"}
+    evidence_payload = {"command": row["command"], "returncode": rc, "stdout": stdout[-4000:],
+                        "stderr": stderr[-2000:], "result": result, "duration_s": round(time.time() - started, 2)}
+    evid = new_id("ev")
+    con.execute("INSERT INTO evidence(id,ticket,project,kind,payload,actor,created_at) VALUES(?,?,?,?,?,?,?)",
+                (evid, ticket, project, "gate", json.dumps(evidence_payload, ensure_ascii=False), actor, time.time()))
+    result["_evidence_id"] = evid
+    audit(con, actor, "gate.run", f"{project}:{ticket}", {"pass": result["pass"], "returncode": rc})
+    return result
+
+
+def op_gate_set(body):
+    project = body["project"]
+    command = body.get("command") or ""
+    enabled = 1 if body.get("enabled", True) else 0
+    con = db()
+    require(con.execute("SELECT 1 FROM projects WHERE name=?", (project,)).fetchone(), 404, "no project")
+    con.execute("INSERT INTO gates(project,command,enabled,updated_at) VALUES(?,?,?,?) "
+                "ON CONFLICT(project) DO UPDATE SET command=excluded.command, enabled=excluded.enabled, "
+                "updated_at=excluded.updated_at", (project, command, enabled, time.time()))
+    audit(con, body.get("actor") or "human", "gate.set", project, {"enabled": enabled})
+    con.close()
+    return {"project": project, "command": command, "enabled": bool(enabled)}
+
+
+def op_gate_get(body):
+    con = db()
+    row = con.execute("SELECT project,command,enabled,updated_at FROM gates WHERE project=?", (body["project"],)).fetchone()
+    con.close()
+    if not row:
+        return {"project": body["project"], "configured": False}
+    return {"project": row["project"], "command": row["command"], "enabled": bool(row["enabled"]),
+            "updated_at": row["updated_at"], "configured": True}
 
 
 # ---------------- operations ----------------
@@ -196,6 +330,7 @@ def op_checkout(body):
             con.close()
             raise ApiError(404, "object not found (use create=true)")
         kind = body.get("kind") or "file"
+        require(kind in ("file", "package"), 400, "kind must be file or package")
         oid = new_id("obj")
         con.execute("INSERT INTO objects(id,project,block,path,kind,current_rev,current_sha,updated_at) VALUES(?,?,?,?,?,0,NULL,?)",
                     (oid, project, body.get("block"), path, kind, time.time()))
@@ -215,11 +350,17 @@ def op_checkout(body):
     wpath = os.path.join(workdir, path)
     os.makedirs(os.path.dirname(wpath), exist_ok=True)
     if obj["current_sha"] and not os.path.exists(wpath):
-        import shutil
-        shutil.copyfile(blob_get(obj["current_sha"]), wpath)
+        if obj["kind"] == "package":
+            package_materialize(obj["current_sha"], wpath)
+        else:
+            import shutil
+            shutil.copyfile(blob_get(obj["current_sha"]), wpath)
     dirty = False
     if obj["current_sha"] and os.path.exists(wpath):
-        dirty = blob_put(wpath)[0] != obj["current_sha"]
+        if obj["kind"] == "package":
+            dirty = package_scan(wpath) != package_load(obj["current_sha"])
+        else:
+            dirty = blob_put(wpath)[0] != obj["current_sha"]
     audit(con, actor, "checkout", f"{project}:{path}", {"ticket": ticket, "ttl": ttl})
     con.close()
     return {"object": path, "rev": obj["current_rev"], "workspace_file": wpath, "local_dirty": dirty,
@@ -245,16 +386,37 @@ def op_checkin(body):
         con.close()
         raise ApiError(409, f"conflict: current rev is {obj['current_rev']}, expected {base}")
     require(os.path.exists(src), 400, f"workspace file missing: {src}")
-    sha, size = blob_put(src)
+    gate = run_gate(con, project, actor, ticket, body, src)
+    if gate is not None and not gate.get("pass"):
+        con.close()
+        raise ApiError(409, f"gate failed: {gate.get('reason') or gate.get('error')}")
+    if obj["kind"] == "package":
+        sha, size, members = package_store(src)
+        members = len(members)
+    else:
+        sha, size = blob_put(src)
+        members = None
     rev = obj["current_rev"] + 1
     rid = new_id("rev")
     con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents) VALUES(?,?,?,?,?,?,?,?,?,?)",
                 (rid, obj["id"], rev, sha, size, actor, ticket, message, time.time(), json.dumps([obj["current_rev"]])))
     con.execute("UPDATE objects SET current_rev=?,current_sha=?,updated_at=? WHERE id=?", (rev, sha, time.time(), obj["id"]))
+    if gate and gate.get("_evidence_id"):
+        con.execute("UPDATE evidence SET created_at=? WHERE id=?", (time.time(), gate["_evidence_id"]))
     con.execute("DELETE FROM leases WHERE object_id=?", (obj["id"],))
-    audit(con, actor, "checkin", f"{project}:{path}", {"rev": rev, "sha": sha, "ticket": ticket, "message": message})
+    detail = {"rev": rev, "sha": sha, "ticket": ticket, "message": message}
+    if members is not None:
+        detail["package_members"] = members
+    if gate is not None:
+        detail["gate"] = gate.get("pass")
+    audit(con, actor, "checkin", f"{project}:{path}", detail)
     con.close()
-    return {"object": path, "rev": rev, "sha256": sha, "size": size}
+    out = {"object": path, "rev": rev, "sha256": sha, "size": size, "kind": obj["kind"]}
+    if members is not None:
+        out["members"] = members
+    if gate is not None:
+        out["gate"] = {k: v for k, v in gate.items() if not k.startswith("_")}
+    return out
 
 
 def op_lease_release(body):
@@ -284,8 +446,14 @@ def op_manifest(body):
         require(s is not None, 404, "snapshot not found")
         return {"project": project, "snapshot": snapshot, "manifest": json.loads(s["manifest"])}
     rows = con.execute("SELECT path,current_rev,current_sha,kind FROM objects WHERE project=? ORDER BY path", (project,)).fetchall()
+    out = {}
+    for r in rows:
+        entry = {"rev": r["current_rev"], "sha256": r["current_sha"], "kind": r["kind"]}
+        if body.get("expand") and r["kind"] == "package" and r["current_sha"]:
+            entry["members"] = package_load(r["current_sha"])
+        out[r["path"]] = entry
     con.close()
-    return {"project": project, "manifest": {r["path"]: {"rev": r["current_rev"], "sha256": r["current_sha"], "kind": r["kind"]} for r in rows}}
+    return {"project": project, "manifest": out}
 
 
 def op_snapshot(body):
@@ -295,6 +463,20 @@ def op_snapshot(body):
     con = db()
     rows = con.execute("SELECT path,current_rev,current_sha,kind FROM objects WHERE project=? ORDER BY path", (project,)).fetchall()
     require(rows, 409, "project has no objects")
+    if body.get("require_gate"):
+        g = gate_config(con, project)
+        require(g is not None and g["enabled"], 409, "no enabled gate configured")
+        last = con.execute("SELECT MAX(r.created_at) FROM revisions r JOIN objects o ON o.id=r.object_id WHERE o.project=?",
+                           (project,)).fetchone()[0] or 0
+        ev = con.execute("SELECT payload,created_at FROM evidence WHERE project=? AND kind='gate' ORDER BY created_at DESC LIMIT 1",
+                         (project,)).fetchone()
+        ok = False
+        if ev and ev["created_at"] >= last:
+            try:
+                ok = json.loads(ev["payload"]).get("result", {}).get("pass") is True
+            except json.JSONDecodeError:
+                ok = False
+        require(ok, 409, "gate has not passed since the latest change")
     manifest = {r["path"]: {"rev": r["current_rev"], "sha256": r["current_sha"], "kind": r["kind"]} for r in rows}
     leases = con.execute("""SELECT l.ticket,o.path FROM leases l JOIN objects o ON o.id=l.object_id WHERE o.project=?""", (project,)).fetchall()
     sid = new_id("snap")
@@ -321,6 +503,23 @@ def op_restore(body):
         if not meta.get("sha256"):
             continue
         out = os.path.join(dest, path)
+        if meta.get("kind") == "package":
+            try:
+                members = package_materialize(meta["sha256"], out)
+            except ApiError as e:
+                mismatches.append({"path": path, "error": e.msg})
+                continue
+            for rel, m in members.items():
+                f = os.path.join(out, rel)
+                if not os.path.exists(f):
+                    mismatches.append({"path": path + "/" + rel, "error": "missing"})
+                    continue
+                h = hashlib.sha256(open(f, "rb").read()).hexdigest()
+                if h == m["sha256"]:
+                    verified += 1
+                else:
+                    mismatches.append({"path": path + "/" + rel, "expected": m["sha256"], "got": h})
+            continue
         os.makedirs(os.path.dirname(out), exist_ok=True)
         src = blob_get(meta["sha256"])
         if not os.path.exists(src):
@@ -359,7 +558,24 @@ def op_diff(body):
         require(r is not None, 404, f"rev {rev} not found")
         return r["sha"]
     sa, sb = get_sha(a), get_sha(b)
+    kind = obj["kind"]
     con.close()
+    if kind == "package":
+        ma, mb = package_load(sa), package_load(sb)
+        added = sorted(set(mb) - set(ma))
+        removed = sorted(set(ma) - set(mb))
+        changed = sorted(k for k in set(ma) & set(mb) if ma[k]["sha256"] != mb[k]["sha256"])
+        details = []
+        for rel in changed[:50]:
+            try:
+                da = open(blob_get(ma[rel]["sha256"]), encoding="utf-8").read()
+                db_ = open(blob_get(mb[rel]["sha256"]), encoding="utf-8").read()
+                d = list(difflib.unified_diff(da.splitlines(), db_.splitlines(), f"rev{a}/{rel}", f"rev{b}/{rel}", lineterm=""))
+                details.append({"path": rel, "kind": "text", "diff": "\n".join(d)[:8000]})
+            except (UnicodeDecodeError, OSError):
+                details.append({"path": rel, "kind": "binary", "sha_a": ma[rel]["sha256"], "sha_b": mb[rel]["sha256"]})
+        return {"object": path, "a": a, "b": b, "kind": "package",
+                "added": added, "removed": removed, "changed": changed, "details": details}
     ta = open(blob_get(sa), "rb").read()
     tb = open(blob_get(sb), "rb").read()
     try:
@@ -468,10 +684,13 @@ ROUTES = {
     ("POST", "/signoff"): op_signoff,
     ("POST", "/context"): op_context,
     ("GET", "/audit"): op_audit_list,
+    ("POST", "/gate"): op_gate_set,
+    ("GET", "/gate"): op_gate_get,
 }
 
 GET_MAP = {
     "/audit": op_audit_list,
+    "/gate": op_gate_get,
     "/manifest": op_manifest,
     "/history": op_history,
     "/diff": op_diff,
@@ -481,7 +700,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.1"
+    server_version = "designctl/0.2"
 
     def log_message(self, *a):
         pass

@@ -39,7 +39,11 @@ Acquires a lease on `project:path` and materializes the current revision at
 `<store>/workspaces/<ticket>/<path>`.
 
 Fields: `project`, `path`, `actor`, `ticket`, `ttl` (seconds, default 900),
-`create` (bool, create the object if missing), `block` (optional), `kind` (optional, default `file`).
+`create` (bool, create the object if missing), `block` (optional),
+`kind` (optional, `file` or `package`; default `file`).
+
+For a `package`, `path` is a workspace directory; checkout materializes every member of the current
+revision into it.
 
 ```bash
 curl -s -X POST localhost:3091/checkout -H "X-Design-Token: $T" \
@@ -71,6 +75,28 @@ curl -s -X POST localhost:3091/checkin -H "X-Design-Token: $T" \
 - Stale base → `409 conflict: current rev is N, expected M`.
 - No lease / wrong holder → `409`.
 - Check-in deletes the lease.
+- **Package objects**: check-in hashes every file under the workspace directory (ignoring `.git`,
+  `__pycache__`, `.DS_Store`, `*.pyc`) and stores one immutable package manifest; the response adds
+  `"kind": "package"` and `"members": <count>`.
+- **Gate**: when the project has an enabled gate, check-in runs it first (see below). `gate: false`
+  skips it for this call; `gate_timeout` sets seconds (default 300). A failing gate returns `409` and
+  creates **no** revision.
+
+### POST /gate / GET /gate
+
+Configure the project regression gate. The command runs with `cwd` = the workspace directory of the
+object being checked in; it must print a single JSON line
+`{"pass": true|false, "metrics": {...}, "artifacts": [...]}`.
+
+```bash
+curl -s -X POST localhost:3091/gate -H "X-Design-Token: $T" \
+  -d '{"project":"chip","command":"python3 scripts/regress.py","actor":"human"}'
+curl -s "localhost:3091/gate?project=chip" -H "X-Design-Token: $T"
+```
+
+Environment available to the command: `DESIGNCTL_PROJECT`, `DESIGNCTL_ACTOR`,
+`DESIGNCTL_TICKET`, `DESIGNCTL_WORKSPACE`. Every run is stored as `gate` evidence
+(stdout/stderr/return code/result/duration).
 
 ### POST /lease/release
 
@@ -94,11 +120,14 @@ curl -s -X POST localhost:3091/snapshot -H "X-Design-Token: $T" \
 `uncommitted_leases` is non-empty when work areas are dirty; the snapshot still captures committed
 revisions only.
 
-### GET /manifest?project=chip[&snapshot=exp1]
+### GET /manifest?project=chip[&snapshot=exp1][&expand=1]
 
 ```json
-{"ok":true,"project":"chip","manifest":{"amp/netlist.scs":{"rev":2,"sha256":"...","kind":"file"}}}
+{"ok":true,"project":"chip","manifest":{"amp/netlist.scs":{"rev":2,"sha256":"...","kind":"file"},
+ "amp/cv/amp_sch":{"rev":1,"sha256":"...","kind":"package"}}}
 ```
+
+With `expand=1`, package entries include their `members` map (`relpath -> {sha256,size}`).
 
 ### POST /restore
 
@@ -109,6 +138,7 @@ curl -s -X POST localhost:3091/restore -H "X-Design-Token: $T" \
 ```
 
 Every restored file is hashed and compared with the manifest entry; mismatches are listed.
+For package objects, every member is restored and verified, and `verified` counts files, not objects.
 
 ### GET /history?project=chip&path=amp/netlist.scs
 
@@ -125,6 +155,14 @@ Text revisions → unified diff; binary revisions → sha256/size summary.
 ```json
 {"ok":true,"object":"amp/netlist.scs","a":1,"b":2,"kind":"text",
  "diff":"--- rev1\n+++ rev2\n@@ ..."}
+```
+
+For package objects, diff returns member sets instead:
+
+```json
+{"ok":true,"object":"amp/cv/amp_sch","a":1,"b":2,"kind":"package",
+ "added":["layout.oa"],"removed":[],"changed":["netlist.scs"],
+ "details":[{"path":"netlist.scs","kind":"text","diff":"..."}]}
 ```
 
 ## Evidence and review
@@ -175,6 +213,9 @@ curl -s -X POST localhost:3091/signoff -H "X-Design-Token: $T" \
 # {"ok":true,"signoff_id":"sig-..."}
 ```
 
+Snapshot promotion gate: `{"require_gate": true}` refuses the snapshot unless a passing gate evidence
+exists with a timestamp at or after the latest revision in the project.
+
 ### GET /review?project=chip
 
 HTML page listing recent changes, snapshots and signoffs. Read-only; no token required on localhost
@@ -203,6 +244,7 @@ HTML page listing recent changes, snapshots and signoffs. Read-only; no token re
 | `designctl release` | `POST /lease/release` |
 | `designctl manifest` | `GET /manifest` |
 | `designctl snapshot` | `POST /snapshot` |
+| `designctl gate set/get` | `POST/GET /gate` |
 | `designctl restore` | `POST /restore` |
 | `designctl history` | `GET /history` |
 | `designctl diff` | `GET /diff` |

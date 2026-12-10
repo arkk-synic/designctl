@@ -57,7 +57,9 @@ class DesignctlTest(unittest.TestCase):
             with urllib.request.urlopen(req, timeout=10) as r:
                 return json.loads(r.read().decode())
         except urllib.error.HTTPError as e:
-            return json.loads(e.read().decode())
+            data = json.loads(e.read().decode())
+            data["http"] = e.code
+            return data
 
     def post(self, path, body):
         return self.call("POST", path, body)
@@ -148,5 +150,104 @@ class DesignctlTest(unittest.TestCase):
             self.assertEqual(e.code, 401)
 
 
+    def test_03_package_and_gate(self):
+        # ---- package object: multi-file atomic revisions ----
+        self.assertTrue(self.post("/project", {"name": "pkg", "actor": "test"})["ok"])
+        path = "amp/cv/amp_sch"
+        r = self.post("/checkout", {"project": "pkg", "path": path, "actor": "A", "ticket": "P1",
+                                    "create": True, "kind": "package"})
+        self.assertTrue(r["ok"], r)
+        d = os.path.join(self.tmp.name, "store", "workspaces", "P1", path)
+        os.makedirs(d, exist_ok=True)
+        with open(os.path.join(d, "manifest.json"), "w") as f:
+            f.write('{"cell":"amp_sch"}\n')
+        with open(os.path.join(d, "netlist.scs"), "w") as f:
+            f.write("v1\n")
+        r = self.post("/checkin", {"project": "pkg", "path": path, "actor": "A", "ticket": "P1", "base_rev": 0})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["rev"], 1)
+        self.assertEqual(r["kind"], "package")
+        self.assertEqual(r["members"], 2)
+
+        self.assertTrue(self.post("/snapshot", {"project": "pkg", "name": "p1", "actor": "A"})["ok"])
+
+        # modify one member, add another -> rev2
+        r = self.post("/checkout", {"project": "pkg", "path": path, "actor": "A", "ticket": "P1"})
+        self.assertTrue(r["ok"])
+        with open(os.path.join(d, "netlist.scs"), "a") as f:
+            f.write("v2\n")
+        with open(os.path.join(d, "layout.oa"), "w") as f:
+            f.write("layout-v2\n")
+        r = self.post("/checkin", {"project": "pkg", "path": path, "actor": "A", "ticket": "P1", "base_rev": 1})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["rev"], 2)
+        self.assertEqual(r["members"], 3)
+
+        d2 = self.call("GET", f"/diff?project=pkg&path={path}&a=1&b=2")
+        self.assertEqual(d2["kind"], "package")
+        self.assertIn("netlist.scs", d2["changed"])
+        self.assertIn("layout.oa", d2["added"])
+
+        # restore p1: two files, layout.oa absent, all hashes verified
+        r = self.post("/restore", {"project": "pkg", "name": "p1"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["verified"], 2)
+        self.assertEqual(r["mismatches"], [])
+        self.assertTrue(os.path.exists(os.path.join(r["restored_to"], path, "manifest.json")))
+        self.assertFalse(os.path.exists(os.path.join(r["restored_to"], path, "layout.oa")))
+
+        # ---- regression gate ----
+        ok_cmd = 'python3 -c \'import json;print(json.dumps({"pass": True, "metrics": {"gain_db": 60.2}}))\''
+        r = self.post("/gate", {"project": "pkg", "command": ok_cmd, "actor": "human"})
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(self.call("GET", "/gate?project=pkg")["enabled"])
+
+        # passing gate on check-in
+        self.assertTrue(self.post("/checkout", {"project": "pkg", "path": "amp/net2.scs", "actor": "A",
+                                                "ticket": "P2", "create": True})["ok"])
+        wf = os.path.join(self.tmp.name, "store", "workspaces", "P2", "amp/net2.scs")
+        os.makedirs(os.path.dirname(wf), exist_ok=True)
+        with open(wf, "w") as f:
+            f.write("net2\n")
+        r = self.post("/checkin", {"project": "pkg", "path": "amp/net2.scs", "actor": "A",
+                                   "ticket": "P2", "base_rev": 0})
+        self.assertTrue(r["ok"], r)
+        self.assertTrue(r["gate"]["pass"])
+        gates = [e for e in self.call("GET", "/evidence?project=pkg&kind=gate")["evidence"]]
+        self.assertTrue(gates)
+
+        # failing gate blocks the revision
+        bad_cmd = 'printf \'{"pass": false, "reason": "gain below spec"}\n\''
+        self.post("/gate", {"project": "pkg", "command": bad_cmd, "actor": "human"})
+        self.assertTrue(self.post("/checkout", {"project": "pkg", "path": "amp/net3.scs", "actor": "A",
+                                                "ticket": "P3", "create": True})["ok"])
+        wf3 = os.path.join(self.tmp.name, "store", "workspaces", "P3", "amp/net3.scs")
+        os.makedirs(os.path.dirname(wf3), exist_ok=True)
+        with open(wf3, "w") as f:
+            f.write("net3\n")
+        r = self.post("/checkin", {"project": "pkg", "path": "amp/net3.scs", "actor": "A",
+                                   "ticket": "P3", "base_rev": 0})
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["http"], 409)
+        self.assertIn("gate failed", r["error"])
+        self.assertEqual(self.call("GET", "/history?project=pkg&path=amp/net3.scs")["current_rev"], 0)
+
+        # snapshot promotion requires a passing gate after the latest change
+        r = self.post("/snapshot", {"project": "pkg", "name": "blocked", "actor": "A", "require_gate": True})
+        self.assertFalse(r["ok"])
+        self.assertEqual(r["http"], 409)
+
+        self.post("/gate", {"project": "pkg", "command": ok_cmd, "actor": "human"})
+        r = self.post("/checkin", {"project": "pkg", "path": "amp/net3.scs", "actor": "A",
+                                   "ticket": "P3", "base_rev": 0})
+        self.assertTrue(r["ok"], r)
+        r = self.post("/snapshot", {"project": "pkg", "name": "promoted", "actor": "A", "require_gate": True})
+        self.assertTrue(r["ok"], r)
+
+
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+class PackageGateTest(DesignctlTest.__base__ if False else object):
+    pass

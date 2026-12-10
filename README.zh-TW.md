@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.1.0)**。檔案級物件、單節點、token 認證。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.2.0)**。檔案級物件、單節點、token 認證。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -28,6 +28,8 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | 能力 | 說明 |
 |---|---|
 | 專案 / block / 物件 | 把晶片專案整理成 block 與受版本控制的物件（任意路徑） |
+| **套件（package）** | 把 cellview/多檔案物件當成單一物件原子檢入/檢出；快照、diff、restore 以成員為單位 |
+| **回歸門檻（gate）** | 專案門檻命令必須在 checkin 前通過；快照晉升可要求最新一次通過 |
 | 版本 | 每次 checkin 產生不可變的內容尋址版本（sha256） |
 | **寫入租約** | 一個物件同時只有一個寫者；TTL 租約；第二個寫者得到 `409` |
 | **樂觀 checkin** | `checkin` 必須帶 `base_rev`；版本已前進就 `409`，不會無聲覆蓋 |
@@ -103,6 +105,26 @@ $CLI signoff chip exp1 --actor human-syc --decision approved -m "reviewed"
 5. **證據是資料，不是文章**。結果（模擬、DRC/LVS 日誌、量測）是掛在 ticket + 專案上的 JSON 證據；審查看證據，不看代理的自述。
 6. **全量稽核**。所有寫入都經伺服器記錄。
 
+## 套件與門檻
+
+**套件**是以目錄表示的單一設計物件（一個 cellview 是多個檔案的集合）。checkin 會原子地快照所有成員，checkout 會展開成員，diff 列出新增/刪除/修改的成員，restore 逐一驗證成員雜湊。
+
+```bash
+$CLI checkout chip amp/cv/amp_sch --actor A --ticket T1 --create --kind package
+$CLI checkin  chip amp/cv/amp_sch --actor A --ticket T1 --base 0 -m "cellview v1"
+$CLI diff     chip amp/cv/amp_sch --a 1 --b 2
+$CLI snapshot chip cellview-v1 --actor A
+$CLI restore  chip cellview-v1
+```
+
+**門檻**是 checkin 前執行的專案命令，必須輸出一行 JSON：`{"pass": true|false, "metrics": {...}}`。結果存為 `gate` 證據；未通過就不會產生新版本。快照晉升可要求「最後一次變更後有通過紀錄」。
+
+```bash
+$CLI gate set chip --command 'python3 scripts/regress.py' --actor human
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
+$CLI snapshot chip milestone-2 --actor A --require-gate
+```
+
 ## API 概覽
 
 全部 JSON；認證標頭 `X-Design-Token`。完整參考：[docs/API.md](docs/API.md)。
@@ -165,12 +187,13 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 
 ## 路線圖
 
-1. cellview/套件物件（支援 Virtuoso/OA）+ 多檔案交易
-2. 分支、3-way diff、合併策略
-3. 回歸門檻：checkin 觸發模擬/驗證，通過才能晉升快照
-4. RBAC（agent/human/service 角色）與唯讀 token
-5. 通知（聊天/郵件）用於簽核與阻塞
-6. 多節點儲存 + 垃圾回收
+1. ~~cellview/套件物件 + 多檔案交易~~ (v0.2)
+2. Virtuoso/OA 感知的套件自動辨識（依 cellview 結構自動找成員）
+3. 分支、3-way diff、合併策略
+4. ~~回歸門檻：checkin 觸發驗證，通過才能晉升~~ (v0.2)
+5. RBAC（agent/human/service 角色）與唯讀 token
+6. 通知（聊天/郵件）用於簽核與阻塞
+7. 多節點儲存 + 垃圾回收
 
 ## 整合
 

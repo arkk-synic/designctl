@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.1.0)**. File-level objects, single node, token auth. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.2.0)**. File-level objects, single node, token auth. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -28,6 +28,8 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | Capability | What it means |
 |---|---|
 | Projects / blocks / objects | Organize a chip project into blocks and versioned objects (any path) |
+| **Packages** | A cellview / multi-file object checks in and out atomically; snapshots, diff and restore work per member |
+| **Regression gates** | A project gate command must pass before check-in; snapshot promotion can require a fresh pass |
 | Revisions | Every check-in creates an immutable content-addressed revision (sha256) |
 | **Write leases** | One writer per object; TTL lease; conflicting second writer gets `409` |
 | **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
@@ -103,6 +105,31 @@ Human review page: `http://127.0.0.1:3091/review?project=chip`.
 5. **Evidence is data, not prose.** Results (`/chip` simulations, DRC/LVS logs, measurements) are JSON evidence linked to ticket + project; reviewers inspect evidence, not agent claims.
 6. **Audit everything.** Every write goes through the server and is recorded.
 
+## Packages and gates
+
+A **package** is a directory treated as one design object (a cellview is a set of files). Check-in
+snapshots every member atomically; check-out materializes them; diff lists added/removed/changed
+members; restore verifies every member hash.
+
+```bash
+$CLI checkout chip amp/cv/amp_sch --actor A --ticket T1 --create --kind package
+# edit files under the workspace directory
+$CLI checkin  chip amp/cv/amp_sch --actor A --ticket T1 --base 0 -m "cellview v1"
+$CLI diff     chip amp/cv/amp_sch --a 1 --b 2     # per-member added/removed/changed
+$CLI snapshot chip cellview-v1 --actor A
+$CLI restore  chip cellview-v1                     # verifies every member sha256
+```
+
+A **gate** is a project command executed before check-in. It must print one JSON line with
+`{"pass": true|false, "metrics": {...}}`; the result is stored as `gate` evidence and a failing gate
+blocks the new revision. Snapshot promotion can require that the gate passed after the latest change.
+
+```bash
+$CLI gate set chip --command 'python3 scripts/regress.py' --actor human
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
+$CLI snapshot chip milestone-2 --actor A --require-gate
+```
+
 ## API overview
 
 All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API.md](docs/API.md).
@@ -165,12 +192,13 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 
 ## Roadmap
 
-1. cellview/package objects (Virtuoso/OA aware) + multi-file transactions
-2. branches, 3-way diff, merge policies
-3. regression gate: check-in triggers simulation/verification, pass required to snapshot promote
-4. RBAC (agent/human/service roles) and read-only tokens
-5. notifications (chat/email) for signoff and blockers
-6. multi-node store + garbage collection
+1. ~~cellview/package objects + multi-file transactions~~ (v0.2)
+2. Virtuoso/OA-aware package detection (automatic member discovery from cellview structure)
+3. branches, 3-way diff, merge policies
+4. ~~regression gate: check-in triggers verification, pass required to promote~~ (v0.2)
+5. RBAC (agent/human/service roles) and read-only tokens
+6. notifications (chat/email) for signoff and blockers
+7. multi-node store + garbage collection
 
 ## Integrations
 
