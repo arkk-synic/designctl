@@ -46,6 +46,24 @@ curl -s -X POST localhost:3091/project \
 # {"ok":true,"project":"chip","id":"prj-..."}
 ```
 
+### POST /library
+
+Create an analog library. `kind` is `circuit`, `tb` or `sim`.
+
+```bash
+curl -s -X POST localhost:3091/library -H "X-Design-Token: $T" \
+  -d '{"project":"chip","name":"circuit","kind":"circuit","actor":"A"}'
+# {"ok":true,"project":"chip","library":"circuit","kind":"circuit"}
+```
+
+### GET /libraries?project=chip
+
+```json
+{"ok":true,"project":"chip","libraries":[
+ {"name":"circuit","kind":"circuit","objects":3},
+ {"name":"sim","kind":"sim","objects":2}]}
+```
+
 ### POST /block
 
 ```bash
@@ -59,8 +77,9 @@ Acquires a lease on `project:path` and materializes the current revision at
 `<store>/workspaces/<ticket>/<path>`.
 
 Fields: `project`, `actor`, `ticket`, `ttl` (seconds, default 900), `mode` (`read` or `write`),
-`rev` (optional revision to materialize), `branch` (default `main`), `wait_seconds` (optional: block and
-retry while the object is locked, up to this many seconds; write mode only), `create` (bool; write mode only),
+`rev` (optional revision to materialize), `branch` (default `main`), `library` (optional; required to be an
+existing library when creating an object in it), `wait_seconds` (optional: block and retry while the
+object is locked, up to this many seconds; write mode only), `create` (bool; write mode only),
 `kind` (`file` or `package`; write/create only), `force` (overwrite a dirty workspace when checking out
 an old revision), `paths` (batch mode: list of `"path"` strings or
 `{path, create, kind, rev, force, branch}` objects).
@@ -101,7 +120,16 @@ Re-checkout by the same `actor`+`ticket` renews the lease. A different actor/tic
 
 Fields: `project`, `path`, `actor`, `ticket`, `base_rev` (required unless `force`), `message`,
 `branch` (default `main`), `note` (optional Markdown change note, <= 64 KiB),
+`refs` (optional list of `{"path": "...", "rev": N}` pins; referenced objects and revisions must exist),
 `workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
+
+`refs` is how a **sim** revision records the exact circuit and testbench revisions it ran against:
+
+```json
+{"project":"chip","path":"sim/amp/tt_27c_ac","actor":"C","ticket":"T3","base_rev":0,
+ "refs":[{"path":"amp/amp_sch","rev":7},{"path":"tb/amp/ac_tb","rev":3}],
+ "note":"# sim ac tt"}
+```
 
 The note is the "why" of the change: problem, requirement, what changed, why this way, how it was
 verified. `revert`, `rollback` and `merge` accept the same `note` field. Template:
@@ -143,7 +171,7 @@ Environment available to the command: `DESIGNCTL_PROJECT`, `DESIGNCTL_ACTOR`,
 
 ### GET /note?project=chip&path=amp/netlist.scs&rev=4
 
-Fetch the Markdown change note of a revision.
+Fetch the Markdown change note and refs of a revision.
 
 ```json
 {"ok":true,"object":"amp/netlist.scs","rev":4,"sha":"...","actor":"A","ticket":"T1",
@@ -229,11 +257,11 @@ curl -s -X POST localhost:3091/snapshot -H "X-Design-Token: $T" \
 `uncommitted_leases` is non-empty when work areas are dirty; the snapshot still captures committed
 revisions only.
 
-### GET /manifest?project=chip[&branch=feature-x][&snapshot=exp1][&expand=1]
+### GET /manifest?project=chip[&branch=feature-x][&library=circuit][&snapshot=exp1][&expand=1]
 
 ```json
-{"ok":true,"project":"chip","manifest":{"amp/netlist.scs":{"rev":2,"sha256":"...","kind":"file"},
- "amp/cv/amp_sch":{"rev":1,"sha256":"...","kind":"package"}}}
+{"ok":true,"project":"chip","manifest":{"amp/netlist.scs":{"rev":2,"sha256":"...","kind":"file","library":"circuit"},
+ "amp/cv/amp_sch":{"rev":1,"sha256":"...","kind":"package","library":"circuit"}}}
 ```
 
 With `expand=1`, package entries include their `members` map (`relpath -> {sha256,size}`).

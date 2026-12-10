@@ -52,6 +52,19 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## Library discipline (analog)
+
+- **circuit**: design agents only. Schematics/layouts/symbols/extracted views; never put testbench or
+  sim config here.
+- **tb**: verification agents. Testbenches/stimuli/checkers. A tb revision may reference circuit
+  revisions (`refs`) but the circuit must never reference a tb.
+- **sim**: run agents. Simulation decks and corner configs. A sim check-in **must** pin the circuit and
+  tb revisions it ran against (`refs`), and its results go to `/evidence`. Do not store large raw
+  results in the store; reference artifact paths.
+- Create libraries once per project (`library create ... --kind circuit|tb|sim`), then use
+  `--library` on checkout for new objects and `manifest --library` to review one library at a time.
+- A milestone snapshot covers all libraries in one manifest; back up after the snapshot.
+
 ## Two agents, one file
 
 1. **Same object, same branch**: the write lease serializes you. On `409` you can

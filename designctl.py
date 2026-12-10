@@ -42,10 +42,12 @@ CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT UNIQUE, creat
 CREATE TABLE IF NOT EXISTS blocks(id TEXT PRIMARY KEY, project TEXT, name TEXT, created_at REAL, meta TEXT,
   UNIQUE(project,name));
 CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, project TEXT, block TEXT, path TEXT, kind TEXT,
-  current_rev INTEGER DEFAULT 0, current_sha TEXT, updated_at REAL, UNIQUE(project,path));
+  current_rev INTEGER DEFAULT 0, current_sha TEXT, updated_at REAL, library TEXT, UNIQUE(project,path));
+CREATE TABLE IF NOT EXISTS libraries(id TEXT PRIMARY KEY, project TEXT, name TEXT, kind TEXT,
+  created_at REAL, created_by TEXT, description TEXT, UNIQUE(project,name));
 CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY, object_id TEXT, rev INTEGER, sha TEXT, size INTEGER,
   actor TEXT, ticket TEXT, message TEXT, created_at REAL, parents TEXT, branch TEXT DEFAULT 'main',
-  note TEXT);
+  note TEXT, refs TEXT);
 CREATE TABLE IF NOT EXISTS leases(object_id TEXT, branch TEXT DEFAULT 'main', holder TEXT, ticket TEXT,
   expires_at REAL, created_at REAL, PRIMARY KEY(object_id, branch));
 CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, project TEXT, name TEXT, manifest TEXT, actor TEXT, created_at REAL,
@@ -97,6 +99,7 @@ TOKENS = _load_tokens()
 ROLE_RULES = {
     # path: allowed roles for writes (GET always allows any authenticated role)
     "/project": {"admin", "writer"},
+    "/library": {"admin", "writer"},
     "/block": {"admin", "writer"},
     "/checkout": {"admin", "writer", "reader"},
     "/checkin": {"admin", "writer"},
@@ -340,6 +343,21 @@ def require_branch(con, project, name):
     require(get_branch(con, project, name) is not None, 404, f"branch {name} not found")
 
 
+LIBRARY_KINDS = ("circuit", "tb", "sim")
+
+
+def get_library(con, project, name):
+    return con.execute("SELECT * FROM libraries WHERE project=? AND name=?", (project, name)).fetchone()
+
+
+def require_library(con, project, name):
+    if not name:
+        return None
+    row = get_library(con, project, name)
+    require(row is not None, 404, f"library {name} not found")
+    return row
+
+
 def branch_head(con, obj_id, branch):
     r = con.execute("SELECT rev, sha FROM branch_heads WHERE object_id=? AND branch=?", (obj_id, branch)).fetchone()
     if r:
@@ -363,13 +381,14 @@ def sync_object_if_main(con, obj_id, branch, rev, sha):
                     (rev, sha, time.time(), obj_id))
 
 
-def branch_revision(con, obj, branch, sha, size, actor, ticket, message, parents_rev=None, note=None):
+def branch_revision(con, obj, branch, sha, size, actor, ticket, message, parents_rev=None, note=None, refs=None):
     rev, _ = branch_head(con, obj["id"], branch)
     new_rev = rev + 1
-    con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents,branch,note) "
-                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
+    con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents,branch,note,refs) "
+                "VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (new_id("rev"), obj["id"], new_rev, sha, size, actor, ticket, message, time.time(),
-                 json.dumps([parents_rev if parents_rev is not None else rev]), branch, note))
+                 json.dumps([parents_rev if parents_rev is not None else rev]), branch, note,
+                 json.dumps(refs, ensure_ascii=False) if refs else None))
     set_branch_head(con, obj["id"], branch, new_rev, sha)
     sync_object_if_main(con, obj["id"], branch, new_rev, sha)
     return new_rev
@@ -613,6 +632,40 @@ def op_verify(body):
     return verify_store(body.get("store") or STORE)
 
 
+# ---------------- libraries ----------------
+
+def op_library_create(body):
+    project = body["project"]
+    name = (body.get("name") or "").strip()
+    kind = body.get("kind") or ""
+    actor = body.get("actor") or "agent"
+    require(re.fullmatch(r"[A-Za-z0-9._-]{1,64}", name or ""), 400, "invalid library name")
+    require(kind in LIBRARY_KINDS, 400, f"kind must be one of {LIBRARY_KINDS}")
+    con = db()
+    require(con.execute("SELECT 1 FROM projects WHERE name=?", (project,)).fetchone(), 404, "no project")
+    require(get_library(con, project, name) is None, 409, "library exists")
+    con.execute("INSERT INTO libraries(id,project,name,kind,created_at,created_by,description) VALUES(?,?,?,?,?,?,?)",
+                (new_id("lib"), project, name, kind, time.time(), actor, body.get("description") or ""))
+    audit(con, actor, "library.create", f"{project}/{name}", {"kind": kind})
+    con.close()
+    return {"project": project, "library": name, "kind": kind}
+
+
+def op_library_list(body):
+    project = body["project"]
+    con = db()
+    require(con.execute("SELECT 1 FROM projects WHERE name=?", (project,)).fetchone(), 404, "no project")
+    rows = con.execute("SELECT * FROM libraries WHERE project=? ORDER BY kind, name", (project,)).fetchall()
+    out = []
+    for r in rows:
+        count = con.execute("SELECT count(*) FROM objects WHERE project=? AND library=?",
+                            (project, r["name"])).fetchone()[0]
+        out.append({"name": r["name"], "kind": r["kind"], "description": r["description"],
+                    "objects": count, "created_at": r["created_at"]})
+    con.close()
+    return {"project": project, "libraries": out}
+
+
 # ---------------- operations ----------------
 
 def op_project_create(body):
@@ -667,7 +720,7 @@ def _lease_acquire(con, obj, actor, ticket, ttl, branch=DEFAULT_BRANCH):
 
 
 def _checkout_one(con, project, path, actor, ticket, ttl, create, kind, mode, rev, force=False,
-                  branch=DEFAULT_BRANCH):
+                  branch=DEFAULT_BRANCH, library=None):
     """Materialize an object (current or a given revision) into the ticket workspace.
 
     mode=write acquires a lease; mode=read never locks. Returns a result dict.
@@ -679,9 +732,10 @@ def _checkout_one(con, project, path, actor, ticket, ttl, create, kind, mode, re
             raise ApiError(404, "object not found (use create=true)")
         kind = kind or "file"
         require(kind in ("file", "package"), 400, "kind must be file or package")
+        require_library(con, project, library)
         oid = new_id("obj")
-        con.execute("INSERT INTO objects(id,project,block,path,kind,current_rev,current_sha,updated_at) "
-                    "VALUES(?,?,?,?,?,0,NULL,?)", (oid, project, None, path, kind, time.time()))
+        con.execute("INSERT INTO objects(id,project,block,path,kind,current_rev,current_sha,updated_at,library) "
+                    "VALUES(?,?,?,?,?,0,NULL,?,?)", (oid, project, None, path, kind, time.time(), library or None))
         set_branch_head(con, oid, DEFAULT_BRANCH, 0, None)
         if branch != DEFAULT_BRANCH:
             set_branch_head(con, oid, branch, 0, None)
@@ -714,8 +768,8 @@ def _checkout_one(con, project, path, actor, ticket, ttl, create, kind, mode, re
         lease_result = round(time.time() + ttl, 1)
     audit(con, actor, "checkout", f"{project}:{path}",
           {"ticket": ticket, "ttl": ttl, "mode": mode, "rev": target_rev, "branch": branch})
-    return {"object": path, "branch": branch, "rev": target_rev, "checked_out_rev": target_rev,
-            "current_rev": target_rev, "sha256": target_sha, "kind": obj["kind"],
+    return {"object": path, "branch": branch, "library": obj["library"] or None, "rev": target_rev,
+            "checked_out_rev": target_rev, "current_rev": target_rev, "sha256": target_sha, "kind": obj["kind"],
             "workspace_file": wpath, "mode": mode, "local_dirty": dirty,
             "lease_expires_at": lease_result}
 
@@ -742,15 +796,15 @@ def op_checkout(body):
                 r = _checkout_one(con, project, item["path"], actor, ticket, ttl,
                                   item.get("create", False), item.get("kind"), mode, item.get("rev"),
                                   bool(item.get("force", body.get("force"))),
-                                  item.get("branch", branch))
+                                  item.get("branch", branch), body.get("library"))
                 results.append(r)
                 if mode == "write":
                     obj = get_object(con, project, item["path"])
-                    acquired.append(obj["id"])
+                    acquired.append((obj["id"], item.get("branch", branch)))
         except ApiError:
             # all-or-nothing for write batches: release leases acquired in this request
-            for oid in acquired:
-                con.execute("DELETE FROM leases WHERE object_id=?", (oid,))
+            for oid, br in acquired:
+                con.execute("DELETE FROM leases WHERE object_id=? AND branch=?", (oid, br))
             con.commit()
             con.close()
             raise
@@ -762,7 +816,8 @@ def op_checkout(body):
     while True:
         try:
             r = _checkout_one(con, project, body["path"], actor, ticket, ttl, bool(body.get("create")),
-                              body.get("kind"), mode, rev, bool(body.get("force")), branch)
+                              body.get("kind"), mode, rev, bool(body.get("force")), branch,
+                              body.get("library"))
             break
         except ApiError as e:
             if e.code == 409 and time.time() < deadline:
@@ -785,6 +840,12 @@ def op_checkin(body):
     note = body.get("note")
     if note is not None:
         require(isinstance(note, str) and len(note) <= 64 * 1024, 400, "note must be a string <= 64 KiB")
+    refs = body.get("refs")
+    if refs is not None:
+        require(isinstance(refs, list) and len(refs) <= 100, 400, "refs must be a list of <= 100 entries")
+        for ref in refs:
+            require(isinstance(ref, dict) and ref.get("path") and ref.get("rev") is not None,
+                    400, "refs entries need path and rev")
     src = body.get("workspace_file") or os.path.join(WS, ticket, path)
     force = bool(body.get("force"))
     branch = body.get("branch") or DEFAULT_BRANCH
@@ -818,7 +879,16 @@ def op_checkin(body):
         con.close()
         return {"object": path, "branch": branch, "rev": head_rev, "sha256": sha,
                 "kind": obj["kind"], "unchanged": True, "members": members}
-    rev = branch_revision(con, obj, branch, sha, size, actor, ticket, message, head_rev, note)
+    if refs:
+        for ref in refs:
+            robj = get_object(con, project, ref["path"])
+            require(robj is not None, 404, f"ref object not found: {ref['path']}")
+            rrow = con.execute("SELECT 1 FROM revisions WHERE object_id=? AND rev=?",
+                               (robj["id"], int(ref["rev"]))).fetchone()
+            require(rrow is not None, 404, f"ref revision not found: {ref['path']} r{ref['rev']}")
+        refs = [{"path": r["path"], "rev": int(r["rev"]), **( {"branch": r["branch"]} if r.get("branch") else {} )}
+                for r in refs]
+    rev = branch_revision(con, obj, branch, sha, size, actor, ticket, message, head_rev, note, refs)
     if gate and gate.get("_evidence_id"):
         con.execute("UPDATE evidence SET created_at=? WHERE id=?", (time.time(), gate["_evidence_id"]))
     con.execute("DELETE FROM leases WHERE object_id=? AND branch=?", (obj["id"], branch))
@@ -830,7 +900,10 @@ def op_checkin(body):
         detail["gate"] = gate.get("pass")
     audit(con, actor, "checkin", f"{project}:{path}@{branch}", detail)
     con.close()
-    out = {"object": path, "branch": branch, "rev": rev, "sha256": sha, "size": size, "kind": obj["kind"]}
+    out = {"object": path, "branch": branch, "library": obj["library"] or None, "rev": rev,
+           "sha256": sha, "size": size, "kind": obj["kind"]}
+    if refs:
+        out["refs"] = refs
     if members is not None:
         out["members"] = members
     if gate is not None:
@@ -868,12 +941,15 @@ def op_manifest(body):
         return {"project": project, "snapshot": snapshot, "branch": s["branch"] or DEFAULT_BRANCH,
                 "manifest": json.loads(s["manifest"])}
     require_branch(con, project, branch)
-    rows = con.execute("""SELECT o.path, h.rev, h.sha, o.kind FROM branch_heads h
+    library = body.get("library")
+    rows = con.execute("""SELECT o.path, h.rev, h.sha, o.kind, o.library FROM branch_heads h
                           JOIN objects o ON o.id=h.object_id
                           WHERE o.project=? AND h.branch=? ORDER BY o.path""", (project, branch)).fetchall()
     out = {}
     for r in rows:
-        entry = {"rev": r["rev"] or 0, "sha256": r["sha"], "kind": r["kind"]}
+        if library and (r["library"] or None) != library:
+            continue
+        entry = {"rev": r["rev"] or 0, "sha256": r["sha"], "kind": r["kind"], "library": r["library"] or None}
         if body.get("expand") and r["kind"] == "package" and r["sha"]:
             entry["members"] = package_load(r["sha"])
         out[r["path"]] = entry
@@ -888,7 +964,7 @@ def op_snapshot(body):
     branch = body.get("branch") or DEFAULT_BRANCH
     con = db()
     require_branch(con, project, branch)
-    rows = con.execute("""SELECT o.path, h.rev, h.sha, o.kind FROM branch_heads h
+    rows = con.execute("""SELECT o.path, h.rev, h.sha, o.kind, o.library FROM branch_heads h
                           JOIN objects o ON o.id=h.object_id
                           WHERE o.project=? AND h.branch=? ORDER BY o.path""", (project, branch)).fetchall()
     rows = [r for r in rows if (r["rev"] or 0) > 0 or r["sha"]]
@@ -907,7 +983,8 @@ def op_snapshot(body):
             except json.JSONDecodeError:
                 ok = False
         require(ok, 409, "gate has not passed since the latest change")
-    manifest = {r["path"]: {"rev": r["rev"], "sha256": r["sha"], "kind": r["kind"]} for r in rows}
+    manifest = {r["path"]: {"rev": r["rev"], "sha256": r["sha"], "kind": r["kind"],
+                            "library": r["library"] or None} for r in rows}
     leases = con.execute("""SELECT l.ticket,o.path FROM leases l JOIN objects o ON o.id=l.object_id
                             WHERE o.project=? AND l.branch=?""", (project, branch)).fetchall()
     sid = new_id("snap")
@@ -974,7 +1051,8 @@ def op_history(body):
     obj = get_object(con, project, path)
     require(obj is not None, 404, "object not found")
     include_notes = bool(body.get("notes"))
-    cols = "rev,sha,size,actor,ticket,message,created_at,COALESCE(branch,'main') branch" + (",note" if include_notes else "")
+    cols = "rev,sha,size,actor,ticket,message,created_at,COALESCE(branch,'main') branch" + (
+        ",note,refs" if include_notes else "")
     rows = con.execute(f"SELECT {cols} FROM revisions WHERE object_id=? ORDER BY rev", (obj["id"],)).fetchall()
     branch = body.get("branch")
     head = branch_head(con, obj["id"], branch) if branch else (obj["current_rev"], obj["current_sha"])
@@ -990,11 +1068,14 @@ def op_note(body):
     con = db()
     obj = get_object(con, project, path)
     require(obj is not None, 404, "object not found")
-    row = con.execute("SELECT rev,sha,size,actor,ticket,message,created_at,COALESCE(branch,'main') branch,note "
+    row = con.execute("SELECT rev,sha,size,actor,ticket,message,created_at,COALESCE(branch,'main') branch,note,refs "
                       "FROM revisions WHERE object_id=? AND rev=?", (obj["id"], rev)).fetchone()
     con.close()
     require(row is not None, 404, f"revision {rev} not found")
-    return {"object": path, **dict(row), "note": row["note"] or ""}
+    out = dict(row)
+    out["note"] = row["note"] or ""
+    out["refs"] = json.loads(row["refs"]) if row["refs"] else []
+    return {"object": path, **out}
 
 
 def op_diff(body):
@@ -1119,10 +1200,12 @@ def op_context(body):
     snaps = con.execute("SELECT name,created_at FROM snapshots WHERE project=? ORDER BY created_at DESC LIMIT 5", (project,)).fetchall()
     ev = con.execute("SELECT ticket,kind,created_at FROM evidence WHERE project=? ORDER BY created_at DESC LIMIT 10", (project,)).fetchall()
     branches = con.execute("SELECT name,base_branch,status FROM branches WHERE project=? ORDER BY created_at", (project,)).fetchall()
+    libs = con.execute("SELECT name,kind FROM libraries WHERE project=? ORDER BY kind,name", (project,)).fetchall()
     con.close()
     return {"project": project, "objects": [dict(o) for o in objs], "active_leases": [dict(l) for l in leases],
             "recent_snapshots": [dict(s) for s in snaps], "recent_evidence": [dict(e) for e in ev],
             "branches": [dict(b) for b in branches] + [{"name": DEFAULT_BRANCH, "base_branch": None, "status": "active"}],
+            "libraries": [dict(x) for x in libs],
             "hint": "acquire lease before editing (per branch); checkin with base_rev; attach evidence; snapshot at milestones; merge branches with /merge"}
 
 
@@ -1559,6 +1642,8 @@ def op_lease_takeover(body):
 
 ROUTES = {
     ("POST", "/project"): op_project_create,
+    ("POST", "/library"): op_library_create,
+    ("GET", "/libraries"): op_library_list,
     ("POST", "/block"): op_block_create,
     ("POST", "/checkout"): op_checkout,
     ("POST", "/checkin"): op_checkin,
@@ -1600,6 +1685,7 @@ GET_MAP = {
     "/note": op_note,
     "/leases": op_leases,
     "/branches": op_branch_list,
+    "/libraries": op_library_list,
     "/generations": op_generations,
     "/verify": op_verify,
     "/manifest": op_manifest,
@@ -1611,7 +1697,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.8"
+    server_version = "designctl/0.9"
 
     def log_message(self, *a):
         pass

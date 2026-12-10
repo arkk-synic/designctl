@@ -918,6 +918,113 @@ class NoteTest(unittest.TestCase):
         page = urllib.request.urlopen(self.url + "/review?project=nt").read().decode()
         self.assertIn("bias drift", page)
 
+class LibraryRefsTest(unittest.TestCase):
+    """circuit / tb / sim libraries and simulation refs pinning."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-lib-")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN="tok", DESIGNCTL_PORT=str(cls.port))
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": "tok"})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def ws(self, ticket, path):
+        return os.path.join(self.tmp.name, "store", "workspaces", ticket, path)
+
+    def put(self, ticket, path, text):
+        full = self.ws(ticket, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def test_libraries_and_sim_refs(self):
+        self.assertTrue(self.call("POST", "/project", {"name": "an", "actor": "t"})["ok"])
+        for name, kind in (("circuit", "circuit"), ("tb", "tb"), ("sim", "sim")):
+            r = self.call("POST", "/library", {"project": "an", "name": name, "kind": kind})
+            self.assertTrue(r["ok"], r)
+        self.assertEqual(self.call("POST", "/library", {"project": "an", "name": "x", "kind": "bad"})["http"], 400)
+        libs = {l["name"]: l for l in self.call("GET", "/libraries?project=an")["libraries"]}
+        self.assertEqual(libs["sim"]["kind"], "sim")
+        # circuit object
+        r = self.call("POST", "/checkout", {"project": "an", "path": "amp/amp_sch", "actor": "A",
+                                            "ticket": "T1", "create": True, "library": "circuit"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["library"], "circuit")
+        self.put("T1", "amp/amp_sch", "schematic\n")
+        r = self.call("POST", "/checkin", {"project": "an", "path": "amp/amp_sch", "actor": "A",
+                                           "ticket": "T1", "base_rev": 0, "message": "sch",
+                                           "note": "# sch"})
+        self.assertTrue(r["ok"], r)
+        circ_rev = r["rev"]
+        # tb object
+        r = self.call("POST", "/checkout", {"project": "an", "path": "tb/ac/ac_tb", "actor": "A",
+                                            "ticket": "T2", "create": True, "library": "tb"})
+        self.put("T2", "tb/ac/ac_tb", "testbench\n")
+        r = self.call("POST", "/checkin", {"project": "an", "path": "tb/ac/ac_tb", "actor": "A",
+                                           "ticket": "T2", "base_rev": 0, "message": "tb"})
+        self.assertTrue(r["ok"], r)
+        tb_rev = r["rev"]
+        # sim object pins circuit + tb revisions
+        r = self.call("POST", "/checkout", {"project": "an", "path": "sim/ac_tt", "actor": "A",
+                                            "ticket": "T3", "create": True, "library": "sim"})
+        self.put("T3", "sim/ac_tt", "analysis ac1\n")
+        r = self.call("POST", "/checkin", {"project": "an", "path": "sim/ac_tt", "actor": "A",
+                                           "ticket": "T3", "base_rev": 0, "message": "sim",
+                                           "note": "# sim run",
+                                           "refs": [{"path": "amp/amp_sch", "rev": circ_rev},
+                                                    {"path": "tb/ac/ac_tb", "rev": tb_rev}]})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(len(r["refs"]), 2)
+        # note endpoint returns refs
+        n = self.call("GET", "/note?project=an&path=sim/ac_tt&rev=1")
+        self.assertEqual([x["path"] for x in n["refs"]], ["amp/amp_sch", "tb/ac/ac_tb"])
+        # bad ref rejected
+        r = self.call("POST", "/checkout", {"project": "an", "path": "sim/ac_ss", "actor": "A",
+                                            "ticket": "T4", "create": True, "library": "sim"})
+        self.put("T4", "sim/ac_ss", "x\n")
+        r = self.call("POST", "/checkin", {"project": "an", "path": "sim/ac_ss", "actor": "A",
+                                           "ticket": "T4", "base_rev": 0,
+                                           "refs": [{"path": "amp/amp_sch", "rev": 99}]})
+        self.assertEqual(r["http"], 404)
+        # manifest grouped/filtered by library
+        m = self.call("GET", "/manifest?project=an&library=circuit")
+        self.assertEqual(list(m["manifest"].keys()), ["amp/amp_sch"])
+        self.assertEqual(m["manifest"]["amp/amp_sch"]["library"], "circuit")
+        m2 = self.call("GET", "/manifest?project=an")
+        self.assertEqual(m2["manifest"]["sim/ac_tt"]["library"], "sim")
+        # unknown library rejected
+        r = self.call("POST", "/checkout", {"project": "an", "path": "pdk/x", "actor": "A",
+                                            "ticket": "T5", "create": True, "library": "nope"})
+        self.assertEqual(r["http"], 404)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

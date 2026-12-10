@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.8.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.9.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -40,6 +40,7 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **No-op check-in** | Checking in unchanged content releases the lease and creates no revision |
 | **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
 | **Snapshots** | Immutable `path -> revision` manifests; restore rebuilds the tree and verifies every sha256 |
+| **Analog library taxonomy** | Projects can define `circuit` / `tb` / `sim` libraries; objects belong to a library; sim revisions pin the circuit + tb revisions they ran against (`refs`) |
 | **Change notes (Markdown)** | Every revision can carry a Markdown note: problem, requirement, change, why, verification; queryable per revision and shown in the review page |
 | **Evidence** | Attach simulation/verification results to a ticket and a revision |
 | **Machine context** | `GET /context` returns a compact state bundle for an LLM (objects, leases, snapshots, evidence) |
@@ -146,6 +147,34 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## Analog library layout: circuit / tb / sim
+
+For analog projects, split the store into three libraries with a one-way dependency
+**circuit ← tb ← sim**:
+
+| Library | Contents |
+|---|---|
+| `circuit` | schematics, layouts, symbols, extracted views, design netlists |
+| `tb` | testbenches, stimuli, loads, checkers |
+| `sim` | simulation decks/corner configs; each sim revision **pins** the circuit and tb revisions it used |
+
+```bash
+designctl library create chip circuit --kind circuit
+designctl library create chip tb --kind tb
+designctl library create chip sim --kind sim
+
+# design work
+designctl checkout chip amp/amp_sch --actor A --ticket T1 --create --library circuit
+# testbench
+designctl checkout chip tb/amp/ac_tb --actor B --ticket T2 --create --library tb
+# simulation config pins design + testbench revisions
+designctl checkin chip sim/amp/tt_27c_ac --actor C --ticket T3 --base 0 \
+  -m "ac tt 27C" --ref amp/amp_sch@7 --ref tb/amp/ac_tb@3
+```
+
+Full layout and rules: [examples/analog-layout.md](examples/analog-layout.md). `manifest --library circuit`
+filters by library; `note` returns the pinned refs; snapshots record the library of every object.
 
 ## Change notes (Markdown)
 
@@ -277,7 +306,9 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/project` | create project |
 | POST | `/block` | create block |
 | POST | `/checkout` | checkout: `mode=read/write`, `rev=N`, `paths=[...]` batch, `branch` |
-| POST | `/checkin` | commit a new revision (`base_rev` required) |
+| POST | `/library` | create a circuit/tb/sim library |
+| GET | `/libraries` | list libraries with object counts |
+| POST | `/checkin` | commit a new revision (`base_rev` required, optional `refs` pins) |
 | POST | `/lease/release` | drop a lease |
 | POST | `/lease/renew` | extend a lease TTL |
 | GET | `/status` | counts, active leases, store size |
@@ -351,6 +382,7 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 3. ~~branches and merge (fast-forward + conflicts)~~ (v0.5)
 4. ~~merge preview, lease wait/takeover (same-file contention)~~ (v0.7)
 5. ~~Markdown change notes per revision~~ (v0.8)
+6. ~~circuit/tb/sim library taxonomy with sim refs~~ (v0.9)
 4. ~~backup/restore/verify and generation rollback~~ (v0.6)
 5. 3-way diff and merge policies
 6. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)

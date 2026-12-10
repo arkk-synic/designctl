@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.8.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.9.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -40,6 +40,7 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **未變更 checkin** | 內容相同時釋放租約、不產生新版本 |
 | **樂觀 checkin** | `checkin` 必須帶 `base_rev`；版本已前進就 `409`，不會無聲覆蓋 |
 | **快照** | 不可變的 `path -> revision` manifest；restore 重建目錄並逐一驗證 sha256 |
+| **類比庫分類** | 可定義 `circuit` / `tb` / `sim` 庫；sim 版本以 `refs` 釘住所用的 circuit/tb 版本 |
 | **變更註記（Markdown）** | 每個版本可附 Markdown 註記（問題/需求/改動/原因/驗證），可依版本查詢、審查頁顯示 |
 | **證據** | 把模擬/驗證結果掛到 ticket 與版本上 |
 | **機器上下文** | `GET /context` 回傳精簡狀態包（物件、租約、快照、證據）給 LLM |
@@ -138,6 +139,26 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## 類比庫結構：circuit / tb / sim
+
+類比開發依 **circuit ← tb ← sim** 單向依賴分成三個庫：
+
+| 庫 | 內容 |
+|---|---|
+| `circuit` | 電路圖、版圖、symbol、抽取檢視、設計網表 |
+| `tb` | testbench、stimulus、負載、checker |
+| `sim` | 模擬 deck/角點設定；每個 sim 版本以 `refs` 固定所用的 circuit/tb 版本 |
+
+```bash
+designctl library create chip circuit --kind circuit
+designctl library create chip tb --kind tb
+designctl library create chip sim --kind sim
+designctl checkin chip sim/amp/tt_27c_ac --actor C --ticket T3 --base 0 \
+  -m "ac tt 27C" --ref amp/amp_sch@7 --ref tb/amp/ac_tb@3
+```
+
+完整布局：[examples/analog-layout.md](examples/analog-layout.md)。`manifest --library` 可過濾，`note` 可查 refs。
 
 ## 變更註記（Markdown）
 
@@ -243,7 +264,9 @@ $CLI branch close chip feature-x --status merged
 | POST | `/project` | 建立專案 |
 | POST | `/block` | 建立 block |
 | POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` 批量、`branch` |
-| POST | `/checkin` | 提交新版本（必須帶 `base_rev`） |
+| POST | `/library` | 建立 circuit/tb/sim 庫 |
+| GET | `/libraries` | 列出庫與物件數 |
+| POST | `/checkin` | 提交新版本（必須帶 `base_rev`，可用 `refs` 釘版本） |
 | POST | `/lease/release` | 釋放租約 |
 | POST | `/lease/renew` | 延長租約 TTL |
 | GET | `/status` | 數量/活躍租約/儲存容量 |
@@ -317,6 +340,7 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 3. ~~分支與合併（fast-forward + 衝突）~~ (v0.5)
 4. ~~合併預覽、租約 wait/takeover（同檔競爭）~~ (v0.7)
 5. ~~每個版本的 Markdown 變更註記~~ (v0.8)
+6. ~~circuit/tb/sim 庫分類與 sim refs~~ (v0.9)
 4. ~~備份/還原/驗證與代次回滾~~ (v0.6)
 5. 3-way diff 與合併策略
 6. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)

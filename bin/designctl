@@ -77,6 +77,7 @@ def main():
                     "create": "--create" in rest, "kind": arg(rest, "--kind", "file"),
                     "mode": "read" if "--read" in rest else "write", "ttl": int(arg(rest, "--ttl", 900)),
                     "branch": arg(rest, "--branch", "main"),
+                    "library": arg(rest, "--library"),
                     "wait_seconds": int(arg(rest, "--wait", 0))}
             if arg(rest, "--rev"):
                 body["rev"] = int(arg(rest, "--rev"))
@@ -86,6 +87,7 @@ def main():
             emit(call("POST", "/checkout", {"project": rest[0], "actor": actor, "ticket": rest[1],
                                             "paths": paths, "mode": "read" if "--read" in rest else "write",
                                             "branch": arg(rest, "--branch", "main"),
+                                            "library": arg(rest, "--library"),
                                             "ttl": int(arg(rest, "--ttl", 900))}))
         elif cmd == "checkin":
             base = arg(rest, "--base")
@@ -93,6 +95,19 @@ def main():
                     "message": msg, "base_rev": int(base) if base is not None else None,
                     "force": "--force" in rest,
                     "branch": arg(rest, "--branch", "main")}
+            refs = []
+            i = 0
+            while i < len(rest):
+                if rest[i] == "--ref" and i + 1 < len(rest):
+                    spec = rest[i + 1]
+                    if "@" in spec:
+                        rpath, rrev = spec.rsplit("@", 1)
+                        refs.append({"path": rpath, "rev": int(rrev)})
+                    i += 2
+                else:
+                    i += 1
+            if refs:
+                body["refs"] = refs
             if "--no-gate" in rest:
                 body["gate"] = False
             if arg(rest, "--gate-timeout"):
@@ -113,8 +128,10 @@ def main():
         elif cmd == "manifest":
             extra = "&expand=1" if "--expand" in rest else ""
             branch = arg(rest, "--branch")
+            library = arg(rest, "--library")
             bq = f"&branch={branch}" if branch else ""
-            emit(call("GET", f"/manifest?project={rest[0]}" + (f"&snapshot={arg(rest, '--snapshot')}" if arg(rest, "--snapshot") else "") + bq + extra))
+            lq = f"&library={library}" if library else ""
+            emit(call("GET", f"/manifest?project={rest[0]}" + (f"&snapshot={arg(rest, '--snapshot')}" if arg(rest, "--snapshot") else "") + bq + lq + extra))
         elif cmd == "snapshot":
             emit(call("POST", "/snapshot", {"project": rest[0], "name": rest[1], "actor": actor,
                                             "require_gate": "--require-gate" in rest,
@@ -154,6 +171,16 @@ def main():
                                             "actor": actor, "ticket": ticket,
                                             "force": "--force" in rest,
                                             "dest": arg(rest, "--dest")}))
+        elif cmd == "library":
+            if rest and rest[0] == "create":
+                emit(call("POST", "/library", {"project": rest[1], "name": rest[2],
+                                               "kind": arg(rest, "--kind", "circuit"),
+                                               "actor": actor, "description": msg}))
+            elif rest and rest[0] == "list":
+                emit(call("GET", f"/libraries?project={rest[1]}"))
+            else:
+                print("usage: designctl library create|list ...", file=sys.stderr)
+                return 2
         elif cmd == "branch":
             if rest and rest[0] == "create":
                 emit(call("POST", "/branch", {"project": rest[1], "name": rest[2],

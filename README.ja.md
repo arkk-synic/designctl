@@ -8,7 +8,7 @@ designctl は、複数の AI エージェントが同じチッププロジェク
 
 Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
 
-ステータス: **MVP (v0.8.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+ステータス: **MVP (v0.9.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
 
 ## なぜ必要か
 
@@ -40,6 +40,7 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **無変更チェックイン** | 内容が同じならリースを解放し、リビジョンを作らない |
 | **楽観的チェックイン** | `checkin` は `base_rev` 必須。古い base は `409`（無言の上書きを防ぐ） |
 | **スナップショット** | 不変の `path -> revision` マニフェスト。restore はツリーを再構築し全 sha256 を検証 |
+| **アナログライブラリ分類** | `circuit` / `tb` / `sim` ライブラリを定義可能。sim リビジョンは使用した circuit/tb リビジョンを `refs` で固定 |
 | **変更ノート（Markdown）** | 各リビジョンに Markdown ノート（問題/要件/変更/理由/検証）を添付。リビジョン単位で取得、レビュー画面にも表示 |
 | **エビデンス** | シミュレーション/検証結果をチケットとリビジョンに紐付け |
 | **マシンコンテキスト** | `GET /context` が LLM 向けの簡潔な状態バンドルを返す |
@@ -141,6 +142,26 @@ $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
+
+## アナログライブラリ構成: circuit / tb / sim
+
+アナログでは **circuit ← tb ← sim** の一方向依存で 3 ライブラリに分けます。
+
+| ライブラリ | 内容 |
+|---|---|
+| `circuit` | 回路図・レイアウト・シンボル・抽出ビュー・設計ネットリスト |
+| `tb` | テストベンチ・stimulus・負荷・チェッカ |
+| `sim` | シミュレーション deck/コーナー設定。各 sim リビジョンは使用した circuit/tb リビジョンを固定 |
+
+```bash
+designctl library create chip circuit --kind circuit
+designctl library create chip tb --kind tb
+designctl library create chip sim --kind sim
+designctl checkin chip sim/amp/tt_27c_ac --actor C --ticket T3 --base 0 \
+  -m "ac tt 27C" --ref amp/amp_sch@7 --ref tb/amp/ac_tb@3
+```
+
+詳細: [examples/analog-layout.md](examples/analog-layout.md)。`manifest --library` で絞り込み、`note` で refs を確認できます。
 
 ## 変更ノート（Markdown）
 
@@ -247,7 +268,9 @@ fast-forward、両側が同じオブジェクトを変更した場合は 409（`
 | POST | `/project` | プロジェクト作成 |
 | POST | `/block` | ブロック作成 |
 | POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` バッチ、`branch` |
-| POST | `/checkin` | 新リビジョン確定（`base_rev` 必須） |
+| POST | `/library` | circuit/tb/sim ライブラリ作成 |
+| GET | `/libraries` | ライブラリ一覧（オブジェクト数付き） |
+| POST | `/checkin` | 新リビジョン確定（`base_rev` 必須、`refs` でピン留め可） |
 | POST | `/lease/release` | リース解放 |
 | POST | `/lease/renew` | リース TTL 延長 |
 | GET | `/status` | 件数・有効リース・ストア容量 |
@@ -321,6 +344,7 @@ $DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
 3. ~~ブランチとマージ（fast-forward + 競合）~~ (v0.5)
 4. ~~マージプレビュー、リース wait/takeover（同一ファイル競合）~~ (v0.7)
 5. ~~リビジョン単位の Markdown 変更ノート~~ (v0.8)
+6. ~~circuit/tb/sim ライブラリ分類と sim refs~~ (v0.9)
 4. ~~バックアップ/リストア/検証と世代ロールバック~~ (v0.6)
 5. 3-way diff とマージポリシー
 6. ~~チェックイン/アウトのモード、revert とスナップショットロールバック~~ (v0.4)
