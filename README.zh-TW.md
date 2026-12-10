@@ -8,7 +8,7 @@ designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個
 
 它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
 
-狀態：**MVP (v0.6.0)**。檔案/套件、含衝突偵測的分支與合併、checkout/checkin 模式、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+狀態：**MVP (v0.7.0)**。檔案/套件、合併預覽+衝突偵測的分支、含 wait/takeover 的 checkout、revert/回滾、含驗證的備份/還原、門檻、角色、快照 diff、GC。單節點。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
 
 ## 為什麼需要
 
@@ -31,7 +31,9 @@ designctl 就是補上的這一層：**機器優先、人可檢查**。
 | **套件（package）** | 把 cellview/多檔案物件當成單一物件原子檢入/檢出；快照、diff、restore 以成員為單位 |
 | **回歸門檻（gate）** | 專案門檻命令必須在 checkin 前通過；快照晉升可要求最新一次通過 |
 | 版本 | 每次 checkin 產生不可變的內容尋址版本（sha256） |
-| **寫入租約** | 一個物件同時只有一個寫者；TTL 租約；第二個寫者得到 `409` |
+| **寫入租約** | 以 (object, branch) 為單位，一個寫者；TTL 租約；第二個寫者得到 409（含持有者/到期）；可用 `wait_seconds` 阻塞等待 |
+| **租約接管** | 管理員可從停止/卡住的代理接管租約（稽核、記錄原持有者） |
+| **合併預覽** | `merge/preview` 在寫入前回報 fast-forward 或衝突與 3-way diff |
 | **唯讀 checkout** | `mode=read` 不取鎖即可展開；審查者/平行讀取不阻塞寫者 |
 | **批量 checkout** | `paths=[...]` 一次鎖多個物件；衝突時全部回退 |
 | **指定版本 checkout** | `rev=N` 展開任一歷史版本（檢視或重做） |
@@ -136,6 +138,21 @@ $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
 ```
 
+## 兩個代理同時要同一個檔案
+
+| 情況 | 系統行為 | 處理方式 |
+|---|---|---|
+| 同一分支、同一物件同時寫 | 第二個寫入 checkout 得到 409（持有者/ticket/到期） | `--wait N` 等待、改用唯讀 checkout、或給第二個代理一個分支 |
+| 一個檔案分給兩個代理 | 同一路徑不支援（租約序列化） | 依物件/block 分工（建議）；不得已時每個代理一個分支，之後合併 |
+| 兩個分支合併 | `merge/preview` 顯示 fast-forward 或衝突（含 3-way diff）；真正合併遇衝突回 409 且不寫入 | 看 diff、revert/rollback 一邊、重新套用，或明確 `strategy=source` |
+| 持有租約的代理掛掉 | 其他人等到 TTL 到期 | 管理員 `lease takeover`（記錄原因）後繼續 |
+
+```bash
+designctl checkout chip amp/netlist.scs --actor B --ticket T2 --wait 120
+designctl merge chip feature-x --target main --preview
+designctl lease takeover chip amp/netlist.scs --actor B --ticket T2 -m "agent A dead"
+```
+
 ## 耐久性與災難復原
 
 - **斷電 / 硬崩潰**：SQLite WAL + `synchronous=FULL`，啟動時 `PRAGMA quick_check`。kill -9 後儲存仍一致，下次啟動重放 WAL。`GET /verify` 回報完整性、引用 blob 與抽樣雜湊。
@@ -235,6 +252,8 @@ $CLI branch close chip feature-x --status merged
 | GET | `/branches` | 分支列表（狀態、已提交物件數） |
 | POST | `/branch/close` | 分支標記 merged/closed |
 | POST | `/merge` | 分支合併到 main（fast-forward/衝突/strategy=source） |
+| POST | `/merge/preview` | 合併 dry-run（fast-forward/衝突 + 3-way diff） |
+| POST | `/lease/takeover` | 管理員接管停滯租約（稽核） |
 | GET | `/leases` | 活躍租約列表 |
 | POST | `/gc` | 未被引用 blob 回收（預設 dry-run） |
 | GET | `/health` | 健康檢查 |
@@ -280,6 +299,7 @@ $DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
 1. ~~cellview/套件物件 + 多檔案交易~~ (v0.2)
 2. Virtuoso/OA 感知的套件自動辨識（依 cellview 結構自動找成員）
 3. ~~分支與合併（fast-forward + 衝突）~~ (v0.5)
+4. ~~合併預覽、租約 wait/takeover（同檔競爭）~~ (v0.7)
 4. ~~備份/還原/驗證與代次回滾~~ (v0.6)
 5. 3-way diff 與合併策略
 6. ~~check-in/out 模式、revert 與快照回滾~~ (v0.4)

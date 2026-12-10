@@ -97,7 +97,7 @@ ROLE_RULES = {
     # path: allowed roles for writes (GET always allows any authenticated role)
     "/project": {"admin", "writer"},
     "/block": {"admin", "writer"},
-    "/checkout": {"admin", "writer"},
+    "/checkout": {"admin", "writer", "reader"},
     "/checkin": {"admin", "writer"},
     "/lease/release": {"admin", "writer"},
     "/lease/renew": {"admin", "writer"},
@@ -119,6 +119,8 @@ ROLE_RULES = {
     "/branch": {"admin", "writer"},
     "/branch/close": {"admin", "writer"},
     "/merge": {"admin", "writer"},
+    "/merge/preview": {"reader"},
+    "/lease/takeover": {"admin"},
     "/leases": {"reader"},
     "/branches": {"reader"},
     "/generations": {"reader"},
@@ -753,8 +755,20 @@ def op_checkout(body):
         con.commit()
         con.close()
         return {"objects": results, "mode": mode, "ticket": ticket, "branch": branch}
-    r = _checkout_one(con, project, body["path"], actor, ticket, ttl, bool(body.get("create")),
-                      body.get("kind"), mode, rev, bool(body.get("force")), branch)
+    wait = int(body.get("wait_seconds") or 0)
+    deadline = time.time() + wait
+    while True:
+        try:
+            r = _checkout_one(con, project, body["path"], actor, ticket, ttl, bool(body.get("create")),
+                              body.get("kind"), mode, rev, bool(body.get("force")), branch)
+            break
+        except ApiError as e:
+            if e.code == 409 and time.time() < deadline:
+                con.rollback()
+                time.sleep(1)
+                continue
+            con.close()
+            raise
     con.commit()
     con.close()
     return r
@@ -1362,23 +1376,8 @@ def op_branch_close(body):
     return {"branch": name, "status": status}
 
 
-def op_merge(body):
-    project = body["project"]
-    source = body.get("source") or body.get("branch")
-    target = body.get("target") or DEFAULT_BRANCH
-    actor = body.get("actor") or "agent"
-    ticket = body.get("ticket") or "adhoc"
-    message = body.get("message") or ""
-    strategy = body.get("strategy")
-    require(source, 400, "source branch required")
-    require(source != target, 409, "source and target are the same branch")
-    require(strategy in (None, "source"), 400, "strategy must be 'source' or omitted")
-    con = db()
-    require_branch(con, project, source)
-    require_branch(con, project, target)
-    con.execute("SELECT name FROM branches WHERE project=? AND name=?", (project, source)).fetchone()
-    require(con.execute("SELECT 1 FROM branches WHERE project=? AND name=?", (project, source)).fetchone(),
-            404, "source must be a non-main branch")
+def _merge_plan(con, project, source, target, strategy=None):
+    """Compute a merge plan without writing anything."""
     objs = con.execute("SELECT * FROM objects WHERE project=? ORDER BY path", (project,)).fetchall()
     plans, skipped, conflicts = [], [], []
     for obj in objs:
@@ -1397,12 +1396,95 @@ def op_merge(body):
         elif strategy == "source":
             plans.append(("source-wins", obj, s_sha, s_rev))
         else:
-            conflicts.append({"path": obj["path"], "source_sha": s_sha, "target_sha": t_sha,
-                              "base_sha": base_sha})
+            conflicts.append({"path": obj["path"], "base_sha": base_sha,
+                              "source_sha": s_sha, "target_sha": t_sha,
+                              "source_rev": s_rev, "target_rev": t_rev})
+    return plans, skipped, conflicts
+
+
+def _text_of_sha(sha, limit=4000):
+    if not sha:
+        return ""
+    path = blob_get(sha)
+    if not os.path.exists(path):
+        return ""
+    try:
+        with open(path, encoding="utf-8") as f:
+            return f.read()[:limit]
+    except (UnicodeDecodeError, OSError):
+        return ""
+
+
+def _conflict_detail(con, project, conflict, base_sha):
+    obj = get_object(con, project, conflict["path"])
+    if obj is None:
+        return conflict
+    def text(sha):
+        if not sha:
+            return ""
+        try:
+            members = package_load(sha)
+            return "\n".join(f"{k}: {v['sha256'][:12]}" for k, v in list(members.items())[:50])
+        except (ApiError, KeyError, ValueError, OSError):
+            pass
+        return _text_of_sha(sha)
+    base = text(conflict["base_sha"])
+    src = text(conflict["source_sha"])
+    tgt = text(conflict["target_sha"])
+    import difflib as _d
+    detail = dict(conflict)
+    detail["diff_source_vs_base"] = "\n".join(
+        _d.unified_diff(base.splitlines(), src.splitlines(), "base", "source", lineterm=""))[:6000]
+    detail["diff_target_vs_base"] = "\n".join(
+        _d.unified_diff(base.splitlines(), tgt.splitlines(), "base", "target", lineterm=""))[:6000]
+    detail["kind"] = obj["kind"]
+    return detail
+
+
+def op_merge_preview(body):
+    project = body["project"]
+    source = body.get("source") or body.get("branch")
+    target = body.get("target") or DEFAULT_BRANCH
+    strategy = body.get("strategy")
+    require(source, 400, "source branch required")
+    require(source != target, 409, "source and target are the same branch")
+    require(strategy in (None, "source"), 400, "strategy must be 'source' or omitted")
+    con = db()
+    require_branch(con, project, source)
+    require_branch(con, project, target)
+    require(con.execute("SELECT 1 FROM branches WHERE project=? AND name=?", (project, source)).fetchone(),
+            404, "source must be a non-main branch")
+    plans, skipped, conflicts = _merge_plan(con, project, source, target, strategy)
+    details = [_conflict_detail(con, project, c, c.get("base_sha")) for c in conflicts]
+    con.close()
+    return {"project": project, "source": source, "target": target, "strategy": strategy,
+            "fast_forward": [p[1]["path"] for p in plans if p[0] == "fast-forward"],
+            "source_wins": [p[1]["path"] for p in plans if p[0] == "source-wins"],
+            "skipped": skipped, "conflicts": details,
+            "writable": not details}
+
+
+def op_merge(body):
+    project = body["project"]
+    source = body.get("source") or body.get("branch")
+    target = body.get("target") or DEFAULT_BRANCH
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    message = body.get("message") or ""
+    strategy = body.get("strategy")
+    require(source, 400, "source branch required")
+    require(source != target, 409, "source and target are the same branch")
+    require(strategy in (None, "source"), 400, "strategy must be 'source' or omitted")
+    con = db()
+    require_branch(con, project, source)
+    require_branch(con, project, target)
+    require(con.execute("SELECT 1 FROM branches WHERE project=? AND name=?", (project, source)).fetchone(),
+            404, "source must be a non-main branch")
+    plans, skipped, conflicts = _merge_plan(con, project, source, target, strategy)
     if conflicts:
         con.close()
         raise ApiError(409, "merge conflicts: " + ", ".join(c["path"] for c in conflicts) +
-                       " (pass strategy=source to take source content)")
+                       " (run merge/preview for 3-way diffs, or pass strategy=source to take source content)")
     merged = []
     for kind, obj, sha, s_rev in plans:
         size_row = con.execute("SELECT size FROM revisions WHERE object_id=? AND rev=?",
@@ -1417,6 +1499,32 @@ def op_merge(body):
     con.close()
     return {"project": project, "source": source, "target": target,
             "merged": merged, "skipped": skipped, "conflicts": []}
+
+
+def op_lease_takeover(body):
+    project = body["project"]
+    path = body["path"]
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    branch = body.get("branch") or DEFAULT_BRANCH
+    reason = body.get("reason") or ""
+    ttl = int(body.get("ttl") or 900)
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    require_branch(con, project, branch)
+    old = active_lease(con, obj["id"], branch)
+    if old:
+        con.execute("DELETE FROM leases WHERE object_id=? AND branch=?", (obj["id"], branch))
+    con.execute("INSERT INTO leases(object_id,branch,holder,ticket,expires_at,created_at) "
+                "VALUES(?,?,?,?,?,?)", (obj["id"], branch, actor, ticket, time.time() + ttl, time.time()))
+    audit(con, actor, "lease.takeover", f"{project}:{path}@{branch}",
+          {"from_holder": old["holder"] if old else None,
+           "from_ticket": old["ticket"] if old else None, "reason": reason})
+    con.close()
+    return {"object": path, "branch": branch, "holder": actor, "ticket": ticket,
+            "lease_expires_at": round(time.time() + ttl, 1),
+            "taken_from": {"holder": old["holder"], "ticket": old["ticket"]} if old else None}
 
 
 ROUTES = {
@@ -1448,6 +1556,8 @@ ROUTES = {
     ("GET", "/branches"): op_branch_list,
     ("POST", "/branch/close"): op_branch_close,
     ("POST", "/merge"): op_merge,
+    ("POST", "/merge/preview"): op_merge_preview,
+    ("POST", "/lease/takeover"): op_lease_takeover,
     ("GET", "/generations"): op_generations,
     ("GET", "/verify"): op_verify,
 }
@@ -1469,7 +1579,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.6"
+    server_version = "designctl/0.7"
 
     def log_message(self, *a):
         pass
@@ -1484,6 +1594,7 @@ class Handler(BaseHTTPRequestHandler):
 
     def _auth(self, need=None):
         roles = roles_for(self.headers.get("X-Design-Token"))
+        self._roles = roles
         if roles is None:
             self._send(401, {"ok": False, "error": "unauthorized"})
             return False
@@ -1533,6 +1644,10 @@ class Handler(BaseHTTPRequestHandler):
         handler = ROUTES.get(("POST", u.path))
         if not handler:
             return self._send(404, {"ok": False, "error": "not found"})
+        # read-mode checkout is allowed for every role; write-mode needs writer/admin
+        if u.path == "/checkout" and str(body.get("mode") or "write") != "read":
+            if not ((self._roles or set()) & {"admin", "writer"}):
+                return self._send(403, {"ok": False, "error": "role required: write checkout needs writer or admin"})
         try:
             return self._send(200, {"ok": True, **handler(body)})
         except ApiError as e:

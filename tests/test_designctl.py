@@ -726,6 +726,123 @@ class DurabilityBackupTest(unittest.TestCase):
             proc3.wait(timeout=10)
             shutil.rmtree(tmp, ignore_errors=True)
 
+class ConcurrencyPolicyTest(unittest.TestCase):
+    """Same-file contention: wait, preview conflicts with 3-way diff, admin takeover."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-cc-")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        cls.roles = {
+            "tokens": [
+                {"token": "adm", "name": "admin", "roles": ["admin"]},
+                {"token": "wr", "name": "writer", "roles": ["writer"]},
+                {"token": "rd", "name": "reader", "roles": ["reader"]},
+            ]
+        }
+        tf = os.path.join(cls.tmp.name, "tokens.json")
+        with open(tf, "w") as f:
+            json.dump(cls.roles, f)
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN_FILE=tf, DESIGNCTL_PORT=str(cls.port))
+        cls.env.pop("DESIGNCTL_TOKEN", None)
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": token})
+        try:
+            with urllib.request.urlopen(req, timeout=20) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def ws(self, ticket, path):
+        return os.path.join(self.tmp.name, "store", "workspaces", ticket, path)
+
+    def write(self, ticket, path, text):
+        full = self.ws(ticket, path)
+        os.makedirs(os.path.dirname(full), exist_ok=True)
+        with open(full, "w") as f:
+            f.write(text)
+
+    def test_same_file_policy(self):
+        self.assertTrue(self.call("adm", "POST", "/project", {"name": "cc", "actor": "t"})["ok"])
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "cc", "path": "a.scs", "actor": "A",
+                                                              "ticket": "T1", "create": True})["ok"])
+        self.write("T1", "a.scs", "base\n")
+        self.assertTrue(self.call("wr", "POST", "/checkin", {"project": "cc", "path": "a.scs", "actor": "A",
+                                                             "ticket": "T1", "base_rev": 0})["ok"])
+        # A holds the lease; B's checkout with wait times out with 409 and holder info
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "cc", "path": "a.scs",
+                                                              "actor": "A", "ticket": "T1"})["ok"])
+        t0 = time.time()
+        r = self.call("wr", "POST", "/checkout", {"project": "cc", "path": "a.scs", "actor": "B",
+                                                  "ticket": "T2", "wait_seconds": 2})
+        self.assertEqual(r["http"], 409)
+        self.assertIn("locked by", r["error"])
+        self.assertGreaterEqual(time.time() - t0, 1.0)
+        # read checkout is still possible
+        self.assertTrue(self.call("rd", "POST", "/checkout", {"project": "cc", "path": "a.scs",
+                                                              "actor": "R", "ticket": "R1", "mode": "read"})["ok"])
+        # admin takeover moves the lease (recorded)
+        r = self.call("adm", "POST", "/lease/takeover", {"project": "cc", "path": "a.scs", "actor": "B",
+                                                         "ticket": "T2", "reason": "A dead"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["taken_from"]["holder"], "A")
+        self.assertEqual(self.call("wr", "POST", "/lease/takeover", {"project": "cc", "path": "a.scs",
+                                                                     "actor": "C"})["http"], 403)
+        self.assertTrue(self.call("wr", "POST", "/lease/release", {"project": "cc", "path": "a.scs",
+                                                                   "actor": "B"})["ok"])
+
+        # two branches change the same file -> preview shows 3-way diffs, merge refuses
+        for br in ("f1", "f2"):
+            self.assertTrue(self.call("wr", "POST", "/branch", {"project": "cc", "name": br, "actor": "A"})["ok"])
+            self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "cc", "path": "a.scs",
+                                                                  "actor": "A", "ticket": br, "branch": br})["ok"])
+            self.write(br, "a.scs", f"base\n{br}\n")
+            self.assertTrue(self.call("wr", "POST", "/checkin", {"project": "cc", "path": "a.scs",
+                                                                 "actor": "A", "ticket": br, "branch": br,
+                                                                 "base_rev": 1})["ok"])
+        p = self.call("rd", "POST", "/merge/preview", {"project": "cc", "source": "f1", "target": "main"})
+        self.assertTrue(p["ok"], p)
+        self.assertEqual(p["conflicts"], [])  # main unchanged since branch -> fast-forward
+        self.assertIn("a.scs", p["fast_forward"])
+        # make main change -> conflict against f2
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "cc", "path": "a.scs",
+                                                              "actor": "A", "ticket": "M"})["ok"])
+        self.write("M", "a.scs", "base\nmain\n")
+        self.assertTrue(self.call("wr", "POST", "/checkin", {"project": "cc", "path": "a.scs",
+                                                             "actor": "A", "ticket": "M", "base_rev": 1})["ok"])
+        p = self.call("rd", "POST", "/merge/preview", {"project": "cc", "source": "f2", "target": "main"})
+        self.assertFalse(p["writable"])
+        self.assertEqual(len(p["conflicts"]), 1)
+        c = p["conflicts"][0]
+        self.assertIn("+f2", c["diff_source_vs_base"])
+        self.assertIn("+main", c["diff_target_vs_base"])
+        # merge still refuses, nothing changed
+        r = self.call("wr", "POST", "/merge", {"project": "cc", "source": "f2", "target": "main"})
+        self.assertEqual(r["http"], 409)
+
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.6.0)**. File/package objects, branches with conflict-detecting merge, checkout/checkin modes, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.7.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -31,7 +31,9 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **Packages** | A cellview / multi-file object checks in and out atomically; snapshots, diff and restore work per member |
 | **Regression gates** | A project gate command must pass before check-in; snapshot promotion can require a fresh pass |
 | Revisions | Every check-in creates an immutable content-addressed revision (sha256) |
-| **Write leases** | One writer per object; TTL lease; conflicting second writer gets `409` |
+| **Write leases** | One writer per (object, branch); TTL lease; conflicting second writer gets `409` with holder + expiry; optional `wait_seconds` to block-retry |
+| **Lease takeover** | Admin can take over a lease from a dead/stuck agent (audited, records the previous holder) |
+| **Merge preview** | `merge/preview` computes fast-forward vs conflicts and returns base/source/target 3-way diffs before anything is written |
 | **Read checkout** | `mode=read` materializes without locking — reviewers and parallel readers never block writers |
 | **Batch checkout** | `paths=[...]` locks several objects in one call; all-or-nothing on conflict |
 | **Revision checkout** | `rev=N` materializes any historical revision for inspection or rework |
@@ -142,6 +144,26 @@ blocks the new revision. Snapshot promotion can require that the gate passed aft
 $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
+```
+
+## When two agents want the same file
+
+| Situation | What the system does | What to do |
+|---|---|---|
+| Two agents write the same object on the same branch | The second write checkout gets `409` (holder + ticket + expiry). Leases are per (object, branch) | `--wait N` to block until free, switch to a read checkout, or give the second agent a branch |
+| One file "split" between two agents | Not supported on a single path — leases serialize writers | Split by object/block (recommended); if unavoidable, one branch per agent and merge afterwards |
+| Merge from two branches | `merge/preview` shows fast-forward vs conflicts with 3-way diffs; real merge refuses conflicts (409, nothing written) | Review the diffs, revert/rollback one side, re-apply, or explicitly `strategy=source`; then merge |
+| Agent died while holding a lease | Others stay blocked until TTL expiry | Admin `lease takeover` (recorded with reason), then continue |
+
+```bash
+# block up to 120s for a lease instead of failing immediately
+designctl checkout chip amp/netlist.scs --actor B --ticket T2 --wait 120
+
+# preview a merge: fast-forward list, conflicts with base/source/target diffs
+designctl merge chip feature-x --target main --preview
+
+# stuck agent: admin takes the lease over (audited)
+designctl lease takeover chip amp/netlist.scs --actor B --ticket T2 -m "agent A dead"
 ```
 
 ## Durability and disaster recovery
@@ -260,6 +282,8 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | GET | `/branches` | list branches with status and committed object counts |
 | POST | `/branch/close` | mark a branch merged/closed |
 | POST | `/merge` | merge a branch into main (fast-forward, conflicts, `strategy=source`) |
+| POST | `/merge/preview` | dry-run merge: fast-forward vs conflicts + 3-way diffs |
+| POST | `/lease/takeover` | admin takeover of a stalled lease (audited) |
 | GET | `/leases` | active leases (path, holder, ticket, expiry) |
 | POST | `/gc` | unreferenced-blob garbage collection (dry-run by default) |
 | GET | `/health` | liveness |
@@ -305,6 +329,7 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 1. ~~cellview/package objects + multi-file transactions~~ (v0.2)
 2. Virtuoso/OA-aware package detection (automatic member discovery from cellview structure)
 3. ~~branches and merge (fast-forward + conflicts)~~ (v0.5)
+4. ~~merge preview, lease wait/takeover (same-file contention)~~ (v0.7)
 4. ~~backup/restore/verify and generation rollback~~ (v0.6)
 5. 3-way diff and merge policies
 6. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)

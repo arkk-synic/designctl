@@ -59,7 +59,8 @@ Acquires a lease on `project:path` and materializes the current revision at
 `<store>/workspaces/<ticket>/<path>`.
 
 Fields: `project`, `actor`, `ticket`, `ttl` (seconds, default 900), `mode` (`read` or `write`),
-`rev` (optional revision to materialize), `branch` (default `main`), `create` (bool; write mode only),
+`rev` (optional revision to materialize), `branch` (default `main`), `wait_seconds` (optional: block and
+retry while the object is locked, up to this many seconds; write mode only), `create` (bool; write mode only),
 `kind` (`file` or `package`; write/create only), `force` (overwrite a dirty workspace when checking out
 an old revision), `paths` (batch mode: list of `"path"` strings or
 `{path, create, kind, rev, force, branch}` objects).
@@ -134,6 +135,19 @@ curl -s "localhost:3091/gate?project=chip" -H "X-Design-Token: $T"
 Environment available to the command: `DESIGNCTL_PROJECT`, `DESIGNCTL_ACTOR`,
 `DESIGNCTL_TICKET`, `DESIGNCTL_WORKSPACE`. Every run is stored as `gate` evidence
 (stdout/stderr/return code/result/duration).
+
+### POST /lease/takeover  (admin)
+
+Take a lease over from a dead or stuck agent. The previous holder is recorded in the audit log.
+
+```bash
+curl -s -X POST localhost:3091/lease/takeover -H "X-Design-Token: $T" \
+  -d '{"project":"chip","path":"amp/netlist.scs","branch":"main","actor":"B","ticket":"T2","reason":"A dead"}'
+# {"ok":true,"holder":"B","ticket":"T2","taken_from":{"holder":"A","ticket":"T1"},...}
+```
+
+Only admin tokens may call it (`403` otherwise). Prefer normal wait/retry; use takeover only when the
+holder is confirmed dead and its TTL has not yet expired.
 
 ### POST /lease/renew
 
@@ -273,6 +287,21 @@ curl -s -X POST localhost:3091/branch/close -H "X-Design-Token: $T" \
 ```
 
 `status` is `merged` or `closed`; the branch and its revisions stay in the store.
+
+### POST /merge/preview
+
+Dry-run a merge. Nothing is written; conflicts include base/source/target shas and 3-way unified diffs.
+
+```bash
+curl -s -X POST localhost:3091/merge/preview -H "X-Design-Token: $T" \
+  -d '{"project":"chip","source":"feature-x","target":"main"}'
+# {"ok":true,"fast_forward":["amp/netlist.scs"],"skipped":[],"conflicts":[],"writable":true}
+
+# with a conflict:
+# {"ok":true,"writable":false,"conflicts":[
+#   {"path":"amp/netlist.scs","base_sha":"...","source_sha":"...","target_sha":"...",
+#    "diff_source_vs_base":"--- base\n+++ source\n...","diff_target_vs_base":"..."}]}
+```
 
 ### POST /merge
 

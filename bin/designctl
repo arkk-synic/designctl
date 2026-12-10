@@ -76,7 +76,8 @@ def main():
             body = {"project": rest[0], "path": rest[1], "actor": actor, "ticket": ticket,
                     "create": "--create" in rest, "kind": arg(rest, "--kind", "file"),
                     "mode": "read" if "--read" in rest else "write", "ttl": int(arg(rest, "--ttl", 900)),
-                    "branch": arg(rest, "--branch", "main")}
+                    "branch": arg(rest, "--branch", "main"),
+                    "wait_seconds": int(arg(rest, "--wait", 0))}
             if arg(rest, "--rev"):
                 body["rev"] = int(arg(rest, "--rev"))
             emit(call("POST", "/checkout", body))
@@ -151,10 +152,23 @@ def main():
                 print("usage: designctl branch create|list|close ...", file=sys.stderr)
                 return 2
         elif cmd == "merge":
-            emit(call("POST", "/merge", {"project": rest[0], "source": rest[1],
-                                          "target": arg(rest, "--target", "main"),
-                                          "actor": actor, "ticket": ticket, "message": msg,
-                                          "strategy": arg(rest, "--strategy")}))
+            body = {"project": rest[0], "source": rest[1],
+                    "target": arg(rest, "--target", "main"),
+                    "actor": actor, "ticket": ticket, "message": msg,
+                    "strategy": arg(rest, "--strategy")}
+            emit(call("POST", "/merge/preview" if "--preview" in rest else "/merge", body))
+        elif cmd == "lease":
+            if rest and rest[0] == "takeover":
+                emit(call("POST", "/lease/takeover", {"project": rest[1], "path": rest[2],
+                                                      "actor": actor, "ticket": ticket,
+                                                      "branch": arg(rest, "--branch", "main"),
+                                                      "ttl": int(arg(rest, "--ttl", 900)),
+                                                      "reason": msg}))
+            elif rest and rest[0] == "list":
+                emit(call("GET", f"/leases?project={rest[1]}"))
+            else:
+                print("usage: designctl lease takeover|list ...", file=sys.stderr)
+                return 2
         elif cmd == "leases":
             emit(call("GET", f"/leases?project={rest[0]}" if rest else "/leases"))
         elif cmd == "generations":

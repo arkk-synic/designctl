@@ -48,6 +48,21 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## Two agents, one file
+
+1. **Same object, same branch**: the write lease serializes you. On `409` you can
+   - `checkout ... --wait N` to block-retry (preferred for short waits),
+   - take a `mode=read` checkout for reading/review,
+   - or ask for a branch (`branch create ...`) and work there.
+   Never spin in a tight retry loop; never try to bypass a lease.
+2. **One file split between two agents**: do not work one path from two places. Split the work by
+   object/block whenever possible. If unavoidable, give each agent its own branch, then merge.
+3. **Merge conflicts**: always run `merge --preview` first; it returns 3-way diffs for conflicting
+   objects. Pick a resolution (revert one side, rollback, re-apply on one branch, or explicitly
+   `--strategy source` with human approval). A real merge writes nothing when there are conflicts.
+4. **Dead holder**: ask the human/admin to run `lease takeover`; do not wait forever and do not edit
+   outside a lease.
+
 ## Durability and recovery
 
 - The store is crash-safe (SQLite WAL + synchronous=FULL). You do not need to do anything after a
