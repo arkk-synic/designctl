@@ -119,7 +119,7 @@ ROLE_RULES = {
     "/branch": {"admin", "writer"},
     "/branch/close": {"admin", "writer"},
     "/merge": {"admin", "writer"},
-    "/merge/preview": {"reader"},
+    "/merge/preview": {"admin", "writer", "reader"},
     "/lease/takeover": {"admin"},
     "/leases": {"reader"},
     "/branches": {"reader"},
@@ -1579,7 +1579,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.7"
+    server_version = "designctl/0.7.1"
 
     def log_message(self, *a):
         pass
