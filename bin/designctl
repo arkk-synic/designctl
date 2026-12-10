@@ -1,0 +1,115 @@
+#!/usr/bin/env python3
+"""designctl CLI — AI-native design data management (human-checkable).
+
+Environment:
+  DESIGNCTL_URL    server URL (default http://127.0.0.1:3091)
+  DESIGNCTL_TOKEN  inline token (optional)
+  DESIGNCTL_TOKEN_FILE  token file (default ~/.config/designctl/token)
+"""
+import json
+import os
+import sys
+import urllib.error
+import urllib.request
+
+URL = os.environ.get("DESIGNCTL_URL", "http://127.0.0.1:3091")
+HOME = os.path.expanduser("~")
+TOKEN_FILE = os.environ.get("DESIGNCTL_TOKEN_FILE", os.path.join(HOME, ".config/designctl/token"))
+
+
+def token():
+    t = os.environ.get("DESIGNCTL_TOKEN")
+    if t:
+        return t.strip()
+    try:
+        return open(TOKEN_FILE, encoding="utf-8").read().strip()
+    except OSError:
+        return ""
+
+
+def call(method, path, body=None):
+    data = json.dumps(body).encode() if body is not None else None
+    req = urllib.request.Request(URL + path, data=data, method=method,
+                                 headers={"Content-Type": "application/json", "X-Design-Token": token()})
+    try:
+        with urllib.request.urlopen(req, timeout=60) as r:
+            return json.loads(r.read().decode())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "http": e.code, "error": e.read().decode()[:800]}
+
+
+def arg(av, name, default=None):
+    if name in av:
+        i = av.index(name)
+        if i + 1 < len(av):
+            return av[i + 1]
+    for a in av:
+        if a.startswith(name + "="):
+            return a.split("=", 1)[1]
+    return default
+
+
+def emit(obj):
+    print(json.dumps(obj, ensure_ascii=False, default=str))
+
+
+def main():
+    a = sys.argv[1:]
+    if not a or a[0] in ("help", "-h", "--help"):
+        print(__doc__)
+        return 0
+    cmd, rest = a[0], a[1:]
+    actor = arg(rest, "--actor", "agent")
+    ticket = arg(rest, "--ticket", "adhoc")
+    msg = arg(rest, "-m") or arg(rest, "--message") or ""
+    try:
+        if cmd == "init":
+            emit(call("POST", "/project", {"name": rest[0], "actor": actor}))
+        elif cmd == "block":
+            emit(call("POST", "/block", {"project": rest[0], "name": rest[1], "actor": actor}))
+        elif cmd == "checkout":
+            emit(call("POST", "/checkout", {"project": rest[0], "path": rest[1], "actor": actor,
+                                            "ticket": ticket, "create": "--create" in rest,
+                                            "ttl": int(arg(rest, "--ttl", 900))}))
+        elif cmd == "checkin":
+            base = arg(rest, "--base")
+            emit(call("POST", "/checkin", {"project": rest[0], "path": rest[1], "actor": actor,
+                                           "ticket": ticket, "message": msg,
+                                           "base_rev": int(base) if base is not None else None,
+                                           "force": "--force" in rest}))
+        elif cmd == "release":
+            emit(call("POST", "/lease/release", {"project": rest[0], "path": rest[1], "actor": actor}))
+        elif cmd == "manifest":
+            emit(call("GET", f"/manifest?project={rest[0]}" + (f"&snapshot={arg(rest, '--snapshot')}" if arg(rest, "--snapshot") else "")))
+        elif cmd == "snapshot":
+            emit(call("POST", "/snapshot", {"project": rest[0], "name": rest[1], "actor": actor}))
+        elif cmd == "restore":
+            emit(call("POST", "/restore", {"project": rest[0], "name": rest[1], "dest": arg(rest, "--dest")}))
+        elif cmd == "history":
+            emit(call("GET", f"/history?project={rest[0]}&path={rest[1]}"))
+        elif cmd == "diff":
+            emit(call("GET", f"/diff?project={rest[0]}&path={rest[1]}&a={arg(rest, '--a')}&b={arg(rest, '--b')}"))
+        elif cmd == "evidence":
+            emit(call("POST", "/evidence", {"project": rest[0], "ticket": ticket,
+                                            "kind": arg(rest, "--kind", "result"),
+                                            "payload": json.loads(arg(rest, "--payload", "{}")), "actor": actor}))
+        elif cmd == "changes":
+            emit(call("GET", f"/changes?project={rest[0]}"))
+        elif cmd == "context":
+            emit(call("GET", f"/context?project={rest[0]}"))
+        elif cmd == "audit":
+            emit(call("GET", f"/audit?limit={arg(rest, '--limit', 100)}"))
+        elif cmd == "signoff":
+            emit(call("POST", "/signoff", {"project": rest[0], "snapshot": rest[1], "actor": actor,
+                                           "decision": arg(rest, "--decision", "approved"), "note": msg}))
+        else:
+            print(__doc__)
+            return 2
+        return 0
+    except IndexError:
+        print("missing argument; run designctl help", file=sys.stderr)
+        return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

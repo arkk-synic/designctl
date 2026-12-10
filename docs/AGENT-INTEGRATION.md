@@ -1,0 +1,105 @@
+# Agent integration
+
+designctl is designed to be the **shared design-data substrate for a group of AI agents** working on one
+chip project. This page describes a recommended workflow and a prompt you can paste into an agent's
+system instructions.
+
+## The contract
+
+1. **One ticket = one unit of work.** An agent works under a ticket id. Use it as `ticket` in every
+   API call, and in evidence.
+2. **Lease before any write.** Call `checkout` on the exact object you will edit. Never edit a file
+   outside your ticket workspace, and never modify another agent's workspace.
+3. **A `409` is normal.** It means someone else holds the lease or the revision moved on. Back off
+   (a few seconds, with jitter), re-read the object with `history`/`context`, then retry.
+4. **Check in with `base_rev`.** The revision you started from is the base. If check-in is rejected,
+   re-read, re-apply your change if it still makes sense, and retry with the new base.
+5. **Snapshot at milestones.** A milestone (first working simulation, layout complete, tape-out
+   candidate) is a `snapshot`. Progress must be reproducible from a snapshot.
+6. **Evidence, not claims.** Every result you report must be attached with `evidence` (command, metrics,
+   artifact paths, revision). Reviewers look at evidence.
+7. **Humans sign.** Never call `signoff` as an agent. Sign-off is reserved for humans.
+8. **Do not fabricate state.** If `context`/`manifest` does not show an object or revision, it does not
+   exist for the team. Ask or wait.
+
+## Suggested loop
+
+```
+context(project)                      # what exists, what is leased, recent snapshots/evidence
+  -> choose target object(s)
+  -> checkout(project, path, actor, ticket)      # retry on 409 with backoff
+  -> edit workspace file
+  -> checkin(project, path, actor, ticket, base_rev, message)
+  -> run simulation/verification (e.g. /chip service or EDA tool)
+  -> evidence(project, ticket, kind, payload)     # bind metrics to revision
+  -> if milestone: snapshot(project, name, actor)
+  -> report: what changed, evidence, open questions
+```
+
+## Conflict handling pseudo-code
+
+```python
+def with_lease(project, path, actor, ticket, edit_fn, base_attempts=3):
+    for attempt in range(base_attempts):
+        r = api.checkout(project=project, path=path, actor=actor, ticket=ticket)
+        if r.get("ok"):
+            edit_fn(r["workspace_file"])
+            c = api.checkin(project=project, path=path, actor=actor, ticket=ticket,
+                            base_rev=r["rev"], message="...")
+            if c.get("ok"):
+                return c
+            if c.get("http") != 409:
+                raise RuntimeError(c)
+        else:
+            if r.get("http") != 409:
+                raise RuntimeError(r)
+            time.sleep(2 + random.random() * 3)
+    raise RuntimeError("could not acquire lease / check in after retries")
+```
+
+## Evidence schema (recommended)
+
+```json
+{
+  "project": "chip",
+  "ticket": "T-123",
+  "kind": "sim",
+  "actor": "agent-A",
+  "payload": {
+    "revision": {"object": "amp/netlist.scs", "rev": 2, "sha256": "..."},
+    "command": "spectre -format nutascii ...",
+    "tool": {"name": "spectre", "version": "..."},
+    "inputs": {"pdk": "...", "corner": "tt"},
+    "metrics": {"gain_db_dc": 60.2, "ugf_hz": 1250000, "pm_deg": 61.0},
+    "specs": {"gain_db_dc": ">=60", "pass": true},
+    "artifacts": ["/abs/path/spectre.log", "/abs/path/raw"]
+  }
+}
+```
+
+## Prompt snippet (paste into an agent's system instructions)
+
+```
+You are an IC design agent working under ticket <TICKET> in project <PROJECT>.
+Design data is managed by designctl at http://127.0.0.1:3091 (CLI: designctl, JSON output).
+
+Rules:
+1. Before editing any design object, acquire a lease with `designctl checkout <PROJECT> <PATH>
+   --actor <AGENT> --ticket <TICKET>`. Never edit another agent's workspace or bypass a lease.
+2. Check in with `--base <rev>` using the revision returned by checkout. On HTTP 409
+   (lease conflict or stale base), back off, re-read (history/context), and retry; do not force.
+3. After simulations/checks, attach results as evidence with the ticket, command, tool
+   versions, metrics, and artifact paths.
+4. Create snapshots at milestones (`designctl snapshot <PROJECT> <NAME> --actor <AGENT>`).
+5. Never sign off; sign-off belongs to humans. Report blockers instead of inventing results.
+6. Use `designctl context <PROJECT>` to get the machine-readable project state before planning.
+```
+
+## Multi-agent packing
+
+- **Scale agents, not objects**: keep the number of agents reasonable relative to the number of
+  independent objects. Leases serialize writers, so N agents on one object is wasted effort.
+- **Partition by block**: assign each agent a block (or a set of cells) and keep the write scopes
+  disjoint. Use `ticket` names that encode the block.
+- **Evidence is the bottleneck**: reviewers can only approve what has evidence. Plan verification
+  before implementation.

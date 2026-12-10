@@ -1,0 +1,193 @@
+# designctl
+
+**高並列チップ開発のための AI ネイティブ設計データ管理。**
+
+[English](README.md) · [日本語](README.ja.md) · [繁體中文](README.zh-TW.md)
+
+designctl は、複数の AI エージェントが同じチッププロジェクトで並行して作業しても互いの成果を上書きしないように制御し、人間には「確認して承認する」席を残すための小さなコントロールプレーンです。
+
+Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
+
+ステータス: **MVP (v0.1.0)**。ファイル単位のオブジェクト、単一ノード、トークン認証。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+
+## なぜ必要か
+
+エンジニア 1 人とエージェント数個なら、ディレクトリと `git` で足ります。**エージェントのチーム**では足りません。
+
+- 2 つのエージェントが同じネットリストを編集し、片方が黙って勝ってしまう
+- シミュレーション結果が、どのリビジョンで得られたものか分からない
+- 「実験 7 の直前の状態に戻す」ためにフォルダを掘り返す必要がある
+- 人間が「何が変わったか、誰が変えたか、レビュー済みか」を判断できない
+
+商用の設計データ管理（ClioSoft SOS、IC Manage、DesignSync、Perforce Methodics）は人間のチーム向けにこの問題を解いていますが、GUI 中心でライセンスが必要で重厚です。エージェントに必要なのはその逆、JSON API、高速なリース、内容ハッシュ、機械可読な履歴です。人間に必要なのは 1 つ、読めるレビュー画面です。
+
+designctl はその欠けた層です。**機械優先、人間が確認可能**。
+
+## 機能
+
+| 機能 | 内容 |
+|---|---|
+| プロジェクト / ブロック / オブジェクト | チッププロジェクトをブロックとバージョン管理されたオブジェクト（任意パス）に整理 |
+| リビジョン | チェックインごとに不変の内容アドレス指定リビジョン（sha256）を作成 |
+| **書き込みリース** | 1 オブジェクト 1 書き込み者。TTL リース。2 人目は `409` |
+| **楽観的チェックイン** | `checkin` は `base_rev` 必須。古い base は `409`（無言の上書きを防ぐ） |
+| **スナップショット** | 不変の `path -> revision` マニフェスト。restore はツリーを再構築し全 sha256 を検証 |
+| **エビデンス** | シミュレーション/検証結果をチケットとリビジョンに紐付け |
+| **マシンコンテキスト** | `GET /context` が LLM 向けの簡潔な状態バンドルを返す |
+| **人間レビュー** | `/review?project=...` の HTML ページ（変更・スナップショット・サインオフ）。`POST /signoff` で承認記録 |
+| **監査** | すべての書き込み操作を actor/action/target/detail で記録 |
+| **ライセンス不要** | Python 3.9+ の 1 プロセス、SQLite、ローカルファイルのみ |
+
+## クイックスタート
+
+```bash
+git clone https://github.com/<you>/designctl.git
+cd designctl
+
+# サーバー起動（初回は ~/.config/designctl/token を生成）
+python3 designctl.py
+# designctl on http://127.0.0.1:3091 store=~/.local/share/designctl/store
+
+# 別シェルで
+export DESIGNCTL_URL=http://127.0.0.1:3091
+export DESIGNCTL_TOKEN=$(cat ~/.config/designctl/token)
+CLI=./bin/designctl
+```
+
+エンドツーエンドのデモ（隔離ストア、ランダムポート）:
+
+```bash
+./examples/demo.sh
+```
+
+### マルチエージェントの最小例
+
+```bash
+$CLI init chip
+$CLI block chip amp
+
+# エージェント A: オブジェクト作成 + リビジョン 1
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1 --create
+#   -> {"workspace_file": ".../workspaces/T1/amp/netlist.scs", ...}
+# ワークスペースのファイルを編集してから:
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 0 -m "initial netlist"
+#   -> {"rev": 1, "sha256": "a2e7..."}
+
+# A がリース保持中にエージェント B が同じオブジェクトを要求
+$CLI checkout chip amp/netlist.scs --actor B --ticket T2
+#   -> 409 object locked by A ticket=T1 until ...
+
+# A が編集、他者が先に進めた場合: 古い base は拒否
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 0 -m "stale"
+#   -> 409 conflict: current rev is 1, expected 0
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 1 -m "bias tweak"
+
+# マイルストーン: スナップショット + 検証付きリストア
+$CLI snapshot chip exp1 --actor A
+$CLI restore chip exp1
+#   -> {"verified": 1, "mismatches": []}
+
+# エビデンス + 人間のサインオフ
+$CLI evidence chip --ticket T1 --kind sim --payload '{"gain_db": 60.2, "spec": "pass"}'
+$CLI signoff chip exp1 --actor human-syc --decision approved -m "reviewed"
+```
+
+人間用レビューページ: `http://127.0.0.1:3091/review?project=chip`。
+
+## 並行性モデル
+
+1. **書く前にリースを取る**。`checkout` は TTL リース（既定 900 秒）を付与。2 人目の書き込み者は `409`。解放・更新・期限切れまで待つ。
+2. **base を付けてチェックイン**。`checkin` は `base_rev` を運ぶ。オブジェクトが進んでいれば `409`。エージェントは読み直して再試行する。
+3. **「フォルダを保存」ではなくスナップショット**。スナップショットは再帰的な `path -> {rev, sha256}` マニフェスト。`restore` はディレクトリに再構築し各 blob のハッシュを検証する。
+4. **内容アドレス指定 blob**。同じ内容は 1 度だけ保存。リビジョンは不変。リストアは検証可能。
+5. **エビデンスはデータであり文章ではない**。結果（シミュレーション、DRC/LVS ログ、測定値）はチケットとプロジェクトに紐付いた JSON エビデンス。レビューは主張ではなくエビデンスを見る。
+6. **すべてを監査**。すべての書き込みはサーバーを経由し記録される。
+
+## API 概要
+
+すべて JSON。認証: ヘッダー `X-Design-Token`。詳細は [docs/API.md](docs/API.md)。
+
+| メソッド | パス | 用途 |
+|---|---|---|
+| POST | `/project` | プロジェクト作成 |
+| POST | `/block` | ブロック作成 |
+| POST | `/checkout` | リース取得 + ワークスペースへファイル展開 |
+| POST | `/checkin` | 新リビジョン確定（`base_rev` 必須） |
+| POST | `/lease/release` | リース解放 |
+| GET/POST | `/manifest` | 現在またはスナップショットのマニフェスト |
+| POST | `/snapshot` | 不変スナップショット作成 |
+| POST | `/restore` | sha256 検証付きでスナップショットを再構築 |
+| GET/POST | `/history` | オブジェクトのリビジョン履歴 |
+| GET/POST | `/diff` | 2 リビジョン間の diff（テキスト/バイナリ） |
+| POST/GET | `/evidence` | エビデンスの登録・照会 |
+| GET/POST | `/changes` | 最近の変更と有効リース |
+| GET/POST | `/context` | エージェント向けの機械可読状態バンドル |
+| POST | `/signoff` | 人間の承認/却下を記録 |
+| GET | `/audit` | 書き込み監査ログ |
+| GET | `/review` | 人間用レビュー HTML |
+| GET | `/health` | ヘルスチェック |
+
+## ストレージ構成
+
+```
+$DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
+├── design.db                     SQLite: プロジェクト/オブジェクト/リビジョン/リース/スナップショット/エビデンス/監査
+├── blobs/<aa>/<sha256>           内容アドレス指定オブジェクト
+├── workspaces/<ticket>/<path>    チケット別ワークエリア
+└── projects/<project>/restore-*  スナップショット復元出力
+```
+
+環境変数: `DESIGNCTL_STORE`、`DESIGNCTL_TOKEN_FILE`、`DESIGNCTL_TOKEN`、`DESIGNCTL_HOST`、`DESIGNCTL_PORT`。
+
+## 人間のワークフロー
+
+- `/review?project=<name>` を開き、変更・スナップショット・サインオフを確認。
+- `POST /signoff`（または `designctl signoff`）でマイルストーンを承認。エージェントは自己承認できない。
+- 手動の確認・復元・diff も同じ CLI で可能。GUI クライアント不要。
+- 監査ログは追記専用で `GET /audit` から取得できる。
+
+## 設計原則
+
+1. **機械優先**: すべての操作は JSON 呼び出し、または JSON を出力する CLI。Web ページは読み取り専用のレビュー面。
+2. **人間はレビューする、操作しない**: 人間は変更とエビデンスを確認し承認する。チェックアウトの世話は不要。
+3. **単一の真実**: マニフェストが権威。エージェントの私的メモリは権威ではない。
+4. **リース + base リビジョン**: 並行書き込みを無言でマージせず、予防・検知・拒否する。
+5. **すべて再現可能**: リビジョンとスナップショットは内容アドレス指定で検証可能。
+6. **主張よりエビデンス**: 受け入れは添付された機械検証可能なエビデンスに基づく。
+
+## ステータスと制限
+
+- v0 は**ファイル単位**。Virtuoso セルビューは複数ファイルのオブジェクトであり、パッケージ単位のトランザクションはロードマップ。
+- 単一ノード、SQLite、トークン認証。RBAC、マルチサイトキャッシュ、レプリケーションは未実装。
+- ブランチ/マージは未実装。線形リビジョン + スナップショットのみ。
+- Git の代替ではない。コード/スクリプトは Git、設計データは designctl、チケット/リビジョン ID で紐付ける。
+- ポートをインターネットに公開しないこと。必要なら認証付きゲートウェイの背後に置く。
+
+## ロードマップ
+
+1. セルビュー/パッケージオブジェクト（Virtuoso/OA 対応）+ 複数ファイルトランザクション
+2. ブランチ、3-way diff、マージポリシー
+3. 回帰ゲート: チェックインがシミュレーション/検証を起動し、合格必須でスナップショット昇格
+4. RBAC（agent/human/service ロール）と読み取り専用トークン
+5. 通知（チャット/メール）でサインオフとブロッカーを通知
+6. マルチノードストア + ガベージコレクション
+
+## 統合
+
+- **エージェント**: [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md) に推奨チケットワークフローと貼り付け可能なプロンプトあり。
+- **EDA パイプライン**: シミュレーション/検証メトリクスをエビデンスとして登録（`POST /evidence`）し、生成元リビジョンに紐付ける。
+- **CI**: `GET /manifest` で正確な設計状態を固定し、人間のゲートに `POST /signoff` を使う。
+
+## コントリビュート
+
+Issue と Pull Request を歓迎します。まずテストを実行してください:
+
+```bash
+python3 tests/test_designctl.py
+```
+
+このプロジェクトは意図的に小さく保ちます: 標準ライブラリのみ、ビルドなし、サーバー 1 ファイル + CLI 1 つ。強い理由がない限りこの方針を維持します。
+
+## ライセンス
+
+MIT — [LICENSE](LICENSE) を参照。

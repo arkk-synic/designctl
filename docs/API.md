@@ -1,0 +1,215 @@
+# designctl API reference (v0)
+
+Base URL: `http://127.0.0.1:3091` (configurable with `DESIGNCTL_HOST` / `DESIGNCTL_PORT`).
+All requests/responses are JSON. Authentication: header `X-Design-Token: <token>`.
+The token is created at `~/.config/designctl/token` on first start (override with `DESIGNCTL_TOKEN` / `DESIGNCTL_TOKEN_FILE`).
+
+Responses are `{"ok": true, ...}` on success. Errors are `{"ok": false, "error": "..."}` with HTTP status:
+
+| Status | Meaning |
+|---|---|
+| 400 | invalid input / missing field / bad JSON |
+| 401 | missing or wrong token |
+| 404 | unknown object/project/snapshot/route |
+| 409 | lease conflict, stale base revision, or no active lease |
+| 413 | request body > 1 MB (files go through the workspace, not HTTP) |
+| 500 | server error |
+
+## Objects and revisions
+
+### POST /project
+
+```bash
+curl -s -X POST localhost:3091/project \
+  -H "X-Design-Token: $T" -H 'Content-Type: application/json' \
+  -d '{"name":"chip","actor":"alice"}'
+# {"ok":true,"project":"chip","id":"prj-..."}
+```
+
+### POST /block
+
+```bash
+curl -s -X POST localhost:3091/block -H "X-Design-Token: $T" \
+  -d '{"project":"chip","name":"amp","actor":"alice"}'
+```
+
+### POST /checkout
+
+Acquires a lease on `project:path` and materializes the current revision at
+`<store>/workspaces/<ticket>/<path>`.
+
+Fields: `project`, `path`, `actor`, `ticket`, `ttl` (seconds, default 900),
+`create` (bool, create the object if missing), `block` (optional), `kind` (optional, default `file`).
+
+```bash
+curl -s -X POST localhost:3091/checkout -H "X-Design-Token: $T" \
+  -d '{"project":"chip","path":"amp/netlist.scs","actor":"A","ticket":"T1","create":true}'
+# {"ok":true,"object":"amp/netlist.scs","rev":0,
+#  "workspace_file":"/.../workspaces/T1/amp/netlist.scs","local_dirty":false,
+#  "lease_expires_at":1796894394.7}
+```
+
+Conflict while another writer holds the lease:
+
+```json
+{"ok":false,"error":"object locked by A ticket=T1 until 17:20:12"}
+```
+
+Re-checkout by the same `actor`+`ticket` renews the lease. A different actor/ticket gets `409`.
+
+### POST /checkin
+
+Fields: `project`, `path`, `actor`, `ticket`, `base_rev` (required unless `force`), `message`,
+`workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
+
+```bash
+curl -s -X POST localhost:3091/checkin -H "X-Design-Token: $T" \
+  -d '{"project":"chip","path":"amp/netlist.scs","actor":"A","ticket":"T1","base_rev":0,"message":"initial"}'
+# {"ok":true,"object":"amp/netlist.scs","rev":1,"sha256":"a2e7...","size":297}
+```
+
+- Stale base → `409 conflict: current rev is N, expected M`.
+- No lease / wrong holder → `409`.
+- Check-in deletes the lease.
+
+### POST /lease/release
+
+```bash
+curl -s -X POST localhost:3091/lease/release -H "X-Design-Token: $T" \
+  -d '{"project":"chip","path":"amp/netlist.scs","actor":"A"}'
+```
+
+## Snapshots and manifests
+
+### POST /snapshot
+
+Immutable `path -> {rev, sha256, kind}` manifest for the whole project.
+
+```bash
+curl -s -X POST localhost:3091/snapshot -H "X-Design-Token: $T" \
+  -d '{"project":"chip","name":"exp1","actor":"A"}'
+# {"ok":true,"snapshot":"exp1","id":"snap-...","objects":1,"uncommitted_leases":[]}
+```
+
+`uncommitted_leases` is non-empty when work areas are dirty; the snapshot still captures committed
+revisions only.
+
+### GET /manifest?project=chip[&snapshot=exp1]
+
+```json
+{"ok":true,"project":"chip","manifest":{"amp/netlist.scs":{"rev":2,"sha256":"...","kind":"file"}}}
+```
+
+### POST /restore
+
+```bash
+curl -s -X POST localhost:3091/restore -H "X-Design-Token: $T" \
+  -d '{"project":"chip","name":"exp1","dest":"/tmp/chip-exp1"}'
+# {"ok":true,"restored_to":"/tmp/chip-exp1","objects":1,"verified":1,"mismatches":[]}
+```
+
+Every restored file is hashed and compared with the manifest entry; mismatches are listed.
+
+### GET /history?project=chip&path=amp/netlist.scs
+
+```json
+{"ok":true,"object":"amp/netlist.scs","current_rev":2,
+ "revisions":[{"rev":1,"sha":"...","size":297,"actor":"A","ticket":"T1","message":"initial","created_at":...},
+              {"rev":2,"sha":"...","size":302,"actor":"A","ticket":"T1","message":"bias tweak","created_at":...}]}
+```
+
+### GET /diff?project=chip&path=amp/netlist.scs&a=1&b=2
+
+Text revisions → unified diff; binary revisions → sha256/size summary.
+
+```json
+{"ok":true,"object":"amp/netlist.scs","a":1,"b":2,"kind":"text",
+ "diff":"--- rev1\n+++ rev2\n@@ ..."}
+```
+
+## Evidence and review
+
+### POST /evidence
+
+Attach machine-checkable results to a ticket/project.
+
+```bash
+curl -s -X POST localhost:3091/evidence -H "X-Design-Token: $T" \
+  -d '{"project":"chip","ticket":"T1","kind":"sim","actor":"A",
+       "payload":{"job":"job-123","metrics":{"gain_db":60.2},"artifacts":["/path/raw"]}}'
+# {"ok":true,"evidence_id":"ev-..."}
+```
+
+### GET /evidence?project=chip[&ticket=T1][&kind=sim][&limit=50]
+
+```json
+{"ok":true,"evidence":[{"id":"ev-...","ticket":"T1","project":"chip","kind":"sim",
+ "payload":"{...}","actor":"A","created_at":...}]}
+```
+
+### GET /changes?project=chip[&since=<epoch>][&limit=100]
+
+Recent revisions plus active leases:
+
+```json
+{"ok":true,"changes":[{"rev":2,"sha":"...","actor":"A","ticket":"T1","message":"...","path":"amp/netlist.scs","created_at":...}],
+ "active_leases":[{"holder":"A","ticket":"T1","path":"amp/netlist.scs","expires_at":...}]}
+```
+
+### GET /context?project=chip
+
+Compact state bundle intended for an LLM prompt:
+
+```json
+{"ok":true,"project":"chip","objects":[...],"active_leases":[...],
+ "recent_snapshots":[...],"recent_evidence":[...],"hint":"acquire lease before editing; ..."}
+```
+
+### POST /signoff
+
+Human approval/rejection of a snapshot. Agents must not call this on their own behalf.
+
+```bash
+curl -s -X POST localhost:3091/signoff -H "X-Design-Token: $T" \
+  -d '{"project":"chip","snapshot":"exp1","actor":"human-syc","decision":"approved","note":"reviewed"}'
+# {"ok":true,"signoff_id":"sig-..."}
+```
+
+### GET /review?project=chip
+
+HTML page listing recent changes, snapshots and signoffs. Read-only; no token required on localhost
+(put it behind an authenticated proxy otherwise).
+
+### GET /audit?limit=100
+
+```json
+{"ok":true,"audit":[{"ts":...,"actor":"A","action":"checkin","target":"chip:amp/netlist.scs","detail":"{...}"}]}
+```
+
+### GET /health
+
+```json
+{"ok":true,"host":"127.0.0.1","port":3091,"store":"/.../store"}
+```
+
+## CLI → API mapping
+
+| CLI | API |
+|---|---|
+| `designctl init` | `POST /project` |
+| `designctl block` | `POST /block` |
+| `designctl checkout` | `POST /checkout` |
+| `designctl checkin` | `POST /checkin` |
+| `designctl release` | `POST /lease/release` |
+| `designctl manifest` | `GET /manifest` |
+| `designctl snapshot` | `POST /snapshot` |
+| `designctl restore` | `POST /restore` |
+| `designctl history` | `GET /history` |
+| `designctl diff` | `GET /diff` |
+| `designctl evidence` | `POST /evidence` |
+| `designctl changes` | `GET /changes` |
+| `designctl context` | `GET /context` |
+| `designctl signoff` | `POST /signoff` |
+| `designctl audit` | `GET /audit` |
+
+CLI configuration: `DESIGNCTL_URL`, `DESIGNCTL_TOKEN`, `DESIGNCTL_TOKEN_FILE`.

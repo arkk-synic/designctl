@@ -1,0 +1,606 @@
+#!/usr/bin/env python3
+"""designctl — AI-native design data management control plane.
+
+Machine-first (JSON over HTTP + CLI), human-checkable (review page + signoff).
+Single Python 3.9+ process, SQLite metadata, content-addressed blobs, no license.
+
+Environment:
+  DESIGNCTL_STORE       store root        (default: ~/.local/share/designctl/store)
+  DESIGNCTL_TOKEN_FILE  API token file    (default: ~/.config/designctl/token)
+  DESIGNCTL_TOKEN       inline token      (overrides token file; useful in tests)
+  DESIGNCTL_HOST        bind host         (default: 127.0.0.1)
+  DESIGNCTL_PORT        bind port         (default: 3091)
+"""
+import difflib
+import hashlib
+import hmac
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+import uuid
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from urllib.parse import urlparse, parse_qs
+
+HOME = os.path.expanduser("~")
+STORE = os.path.abspath(os.environ.get("DESIGNCTL_STORE", os.path.join(HOME, ".local/share/designctl/store")))
+TOKEN_FILE = os.path.abspath(os.environ.get("DESIGNCTL_TOKEN_FILE", os.path.join(HOME, ".config/designctl/token")))
+HOST = os.environ.get("DESIGNCTL_HOST", "127.0.0.1")
+PORT = int(os.environ.get("DESIGNCTL_PORT", "3091"))
+MAX_BODY = 1 << 20
+
+DB = os.path.join(STORE, "design.db")
+BLOBS = os.path.join(STORE, "blobs")
+WS = os.path.join(STORE, "workspaces")
+LOCK = threading.Lock()
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS projects(id TEXT PRIMARY KEY, name TEXT UNIQUE, created_at REAL, meta TEXT);
+CREATE TABLE IF NOT EXISTS blocks(id TEXT PRIMARY KEY, project TEXT, name TEXT, created_at REAL, meta TEXT,
+  UNIQUE(project,name));
+CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, project TEXT, block TEXT, path TEXT, kind TEXT,
+  current_rev INTEGER DEFAULT 0, current_sha TEXT, updated_at REAL, UNIQUE(project,path));
+CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY, object_id TEXT, rev INTEGER, sha TEXT, size INTEGER,
+  actor TEXT, ticket TEXT, message TEXT, created_at REAL, parents TEXT);
+CREATE TABLE IF NOT EXISTS leases(object_id TEXT PRIMARY KEY, holder TEXT, ticket TEXT, expires_at REAL, created_at REAL);
+CREATE TABLE IF NOT EXISTS snapshots(id TEXT PRIMARY KEY, project TEXT, name TEXT, manifest TEXT, actor TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS evidence(id TEXT PRIMARY KEY, ticket TEXT, project TEXT, kind TEXT, payload TEXT,
+  actor TEXT, created_at REAL);
+CREATE TABLE IF NOT EXISTS audit(id INTEGER PRIMARY KEY AUTOINCREMENT, ts REAL, actor TEXT, action TEXT,
+  target TEXT, detail TEXT);
+CREATE TABLE IF NOT EXISTS signoffs(id TEXT PRIMARY KEY, project TEXT, snapshot TEXT, actor TEXT, decision TEXT,
+  note TEXT, created_at REAL);
+"""
+
+
+def token():
+    inline = os.environ.get("DESIGNCTL_TOKEN")
+    if inline:
+        return inline.strip()
+    try:
+        return open(TOKEN_FILE, encoding="utf-8").read().strip()
+    except OSError:
+        return ""
+
+
+def db():
+    con = sqlite3.connect(DB, timeout=15)
+    con.row_factory = sqlite3.Row
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA busy_timeout=15000")
+    return con
+
+
+def init():
+    os.makedirs(BLOBS, exist_ok=True)
+    os.makedirs(WS, exist_ok=True)
+    con = db()
+    con.executescript(SCHEMA)
+    con.commit()
+    con.close()
+
+
+def audit(con, actor, action, target, detail=None):
+    con.execute("INSERT INTO audit(ts,actor,action,target,detail) VALUES(?,?,?,?,?)",
+                (time.time(), actor or "", action, target or "", json.dumps(detail or {}, ensure_ascii=False)))
+    con.commit()
+
+
+def blob_put(path):
+    h = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        while True:
+            b = f.read(1 << 20)
+            if not b:
+                break
+            h.update(b)
+            size += len(b)
+    sha = h.hexdigest()
+    dst = os.path.join(BLOBS, sha[:2], sha)
+    if not os.path.exists(dst):
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        tmp = dst + ".tmp." + uuid.uuid4().hex[:8]
+        with open(path, "rb") as src, open(tmp, "wb") as out:
+            while True:
+                b = src.read(1 << 20)
+                if not b:
+                    break
+                out.write(b)
+        os.replace(tmp, dst)
+    return sha, size
+
+
+def blob_get(sha):
+    return os.path.join(BLOBS, sha[:2], sha)
+
+
+def new_id(prefix):
+    return prefix + "-" + uuid.uuid4().hex[:12]
+
+
+def project_root(project):
+    return os.path.join(STORE, "projects", project)
+
+
+class ApiError(Exception):
+    def __init__(self, code, msg):
+        self.code = code
+        self.msg = msg
+
+
+def require(cond, code, msg):
+    if not cond:
+        raise ApiError(code, msg)
+
+
+def get_object(con, project, path):
+    return con.execute("SELECT * FROM objects WHERE project=? AND path=?", (project, path)).fetchone()
+
+
+def active_lease(con, obj_id):
+    r = con.execute("SELECT * FROM leases WHERE object_id=?", (obj_id,)).fetchone()
+    if not r:
+        return None
+    if r["expires_at"] < time.time():
+        con.execute("DELETE FROM leases WHERE object_id=?", (obj_id,))
+        con.commit()
+        return None
+    return r
+
+
+# ---------------- operations ----------------
+
+def op_project_create(body):
+    name = (body.get("name") or "").strip()
+    require(name and re.fullmatch(r"[A-Za-z0-9._-]+", name), 400, "invalid project name")
+    con = db()
+    if con.execute("SELECT 1 FROM projects WHERE name=?", (name,)).fetchone():
+        con.close()
+        raise ApiError(409, "project exists")
+    pid = new_id("prj")
+    con.execute("INSERT INTO projects(id,name,created_at,meta) VALUES(?,?,?,?)",
+                (pid, name, time.time(), json.dumps(body.get("meta") or {}, ensure_ascii=False)))
+    os.makedirs(project_root(name), exist_ok=True)
+    audit(con, body.get("actor", "human"), "project.create", name, {"id": pid})
+    con.close()
+    return {"project": name, "id": pid}
+
+
+def op_block_create(body):
+    project = body["project"]
+    name = body["name"]
+    con = db()
+    require(con.execute("SELECT 1 FROM projects WHERE name=?", (project,)).fetchone(), 404, "no project")
+    bid = new_id("blk")
+    con.execute("INSERT INTO blocks(id,project,name,created_at,meta) VALUES(?,?,?,?,?)",
+                (bid, project, name, time.time(), json.dumps(body.get("meta") or {})))
+    audit(con, body.get("actor", "human"), "block.create", f"{project}/{name}", {"id": bid})
+    con.close()
+    return {"block": name, "id": bid}
+
+
+def op_checkout(body):
+    project = body["project"]
+    path = body["path"]
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    ttl = int(body.get("ttl") or 900)
+    create = bool(body.get("create"))
+    con = db()
+    obj = get_object(con, project, path)
+    if obj is None:
+        if not create:
+            con.close()
+            raise ApiError(404, "object not found (use create=true)")
+        kind = body.get("kind") or "file"
+        oid = new_id("obj")
+        con.execute("INSERT INTO objects(id,project,block,path,kind,current_rev,current_sha,updated_at) VALUES(?,?,?,?,?,0,NULL,?)",
+                    (oid, project, body.get("block"), path, kind, time.time()))
+        con.commit()
+        obj = get_object(con, project, path)
+    lease = active_lease(con, obj["id"])
+    if lease and not (lease["holder"] == actor and lease["ticket"] == ticket):
+        con.close()
+        raise ApiError(409, f"object locked by {lease['holder']} ticket={lease['ticket']} "
+                            f"until {time.strftime('%H:%M:%S', time.localtime(lease['expires_at']))}")
+    if lease:
+        con.execute("UPDATE leases SET expires_at=? WHERE object_id=?", (time.time() + ttl, obj["id"]))
+    else:
+        con.execute("INSERT INTO leases(object_id,holder,ticket,expires_at,created_at) VALUES(?,?,?,?,?)",
+                    (obj["id"], actor, ticket, time.time() + ttl, time.time()))
+    workdir = os.path.join(WS, ticket)
+    wpath = os.path.join(workdir, path)
+    os.makedirs(os.path.dirname(wpath), exist_ok=True)
+    if obj["current_sha"] and not os.path.exists(wpath):
+        import shutil
+        shutil.copyfile(blob_get(obj["current_sha"]), wpath)
+    dirty = False
+    if obj["current_sha"] and os.path.exists(wpath):
+        dirty = blob_put(wpath)[0] != obj["current_sha"]
+    audit(con, actor, "checkout", f"{project}:{path}", {"ticket": ticket, "ttl": ttl})
+    con.close()
+    return {"object": path, "rev": obj["current_rev"], "workspace_file": wpath, "local_dirty": dirty,
+            "lease_expires_at": round(time.time() + ttl, 1)}
+
+
+def op_checkin(body):
+    project = body["project"]
+    path = body["path"]
+    actor = body.get("actor") or "agent"
+    ticket = body.get("ticket") or "adhoc"
+    message = body.get("message") or ""
+    src = body.get("workspace_file") or os.path.join(WS, ticket, path)
+    force = bool(body.get("force"))
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    lease = active_lease(con, obj["id"])
+    require(lease is not None, 409, "no active lease (checkout first)")
+    require(lease["holder"] == actor and lease["ticket"] == ticket, 409, "lease held by someone else")
+    base = body.get("base_rev")
+    if not force and base is not None and int(base) != obj["current_rev"]:
+        con.close()
+        raise ApiError(409, f"conflict: current rev is {obj['current_rev']}, expected {base}")
+    require(os.path.exists(src), 400, f"workspace file missing: {src}")
+    sha, size = blob_put(src)
+    rev = obj["current_rev"] + 1
+    rid = new_id("rev")
+    con.execute("INSERT INTO revisions(id,object_id,rev,sha,size,actor,ticket,message,created_at,parents) VALUES(?,?,?,?,?,?,?,?,?,?)",
+                (rid, obj["id"], rev, sha, size, actor, ticket, message, time.time(), json.dumps([obj["current_rev"]])))
+    con.execute("UPDATE objects SET current_rev=?,current_sha=?,updated_at=? WHERE id=?", (rev, sha, time.time(), obj["id"]))
+    con.execute("DELETE FROM leases WHERE object_id=?", (obj["id"],))
+    audit(con, actor, "checkin", f"{project}:{path}", {"rev": rev, "sha": sha, "ticket": ticket, "message": message})
+    con.close()
+    return {"object": path, "rev": rev, "sha256": sha, "size": size}
+
+
+def op_lease_release(body):
+    project = body["project"]
+    path = body["path"]
+    actor = body.get("actor") or "agent"
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    lease = active_lease(con, obj["id"])
+    if lease and lease["holder"] != actor and not body.get("force"):
+        con.close()
+        raise ApiError(409, f"lease held by {lease['holder']}")
+    con.execute("DELETE FROM leases WHERE object_id=?", (obj["id"],))
+    audit(con, actor, "lease.release", f"{project}:{path}", {})
+    con.close()
+    return {"released": True}
+
+
+def op_manifest(body):
+    project = body["project"]
+    snapshot = body.get("snapshot")
+    con = db()
+    if snapshot:
+        s = con.execute("SELECT * FROM snapshots WHERE project=? AND name=?", (project, snapshot)).fetchone()
+        con.close()
+        require(s is not None, 404, "snapshot not found")
+        return {"project": project, "snapshot": snapshot, "manifest": json.loads(s["manifest"])}
+    rows = con.execute("SELECT path,current_rev,current_sha,kind FROM objects WHERE project=? ORDER BY path", (project,)).fetchall()
+    con.close()
+    return {"project": project, "manifest": {r["path"]: {"rev": r["current_rev"], "sha256": r["current_sha"], "kind": r["kind"]} for r in rows}}
+
+
+def op_snapshot(body):
+    project = body["project"]
+    name = body["name"]
+    actor = body.get("actor") or "agent"
+    con = db()
+    rows = con.execute("SELECT path,current_rev,current_sha,kind FROM objects WHERE project=? ORDER BY path", (project,)).fetchall()
+    require(rows, 409, "project has no objects")
+    manifest = {r["path"]: {"rev": r["current_rev"], "sha256": r["current_sha"], "kind": r["kind"]} for r in rows}
+    leases = con.execute("""SELECT l.ticket,o.path FROM leases l JOIN objects o ON o.id=l.object_id WHERE o.project=?""", (project,)).fetchall()
+    sid = new_id("snap")
+    con.execute("INSERT INTO snapshots(id,project,name,manifest,actor,created_at) VALUES(?,?,?,?,?,?)",
+                (sid, project, name, json.dumps(manifest, ensure_ascii=False), actor, time.time()))
+    audit(con, actor, "snapshot.create", f"{project}/{name}", {"objects": len(manifest), "uncommitted_leases": len(leases)})
+    con.close()
+    return {"snapshot": name, "id": sid, "objects": len(manifest), "uncommitted_leases": [dict(l) for l in leases]}
+
+
+def op_restore(body):
+    project = body["project"]
+    snapshot = body["name"]
+    dest = body.get("dest") or os.path.join(project_root(project), "restore-" + snapshot)
+    con = db()
+    s = con.execute("SELECT * FROM snapshots WHERE project=? AND name=?", (project, snapshot)).fetchone()
+    require(s is not None, 404, "snapshot not found")
+    manifest = json.loads(s["manifest"])
+    con.close()
+    import shutil
+    verified = 0
+    mismatches = []
+    for path, meta in manifest.items():
+        if not meta.get("sha256"):
+            continue
+        out = os.path.join(dest, path)
+        os.makedirs(os.path.dirname(out), exist_ok=True)
+        src = blob_get(meta["sha256"])
+        if not os.path.exists(src):
+            mismatches.append({"path": path, "error": "blob missing"})
+            continue
+        shutil.copyfile(src, out)
+        h = hashlib.sha256(open(out, "rb").read()).hexdigest()
+        if h == meta["sha256"]:
+            verified += 1
+        else:
+            mismatches.append({"path": path, "expected": meta["sha256"], "got": h})
+    return {"restored_to": dest, "objects": len(manifest), "verified": verified, "mismatches": mismatches}
+
+
+def op_history(body):
+    project = body["project"]
+    path = body["path"]
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    rows = con.execute("SELECT rev,sha,size,actor,ticket,message,created_at FROM revisions WHERE object_id=? ORDER BY rev", (obj["id"],)).fetchall()
+    con.close()
+    return {"object": path, "current_rev": obj["current_rev"], "revisions": [dict(r) for r in rows]}
+
+
+def op_diff(body):
+    project = body["project"]
+    path = body["path"]
+    a = body.get("a")
+    b = body.get("b")
+    con = db()
+    obj = get_object(con, project, path)
+    require(obj is not None, 404, "object not found")
+    def get_sha(rev):
+        r = con.execute("SELECT sha FROM revisions WHERE object_id=? AND rev=?", (obj["id"], rev)).fetchone()
+        require(r is not None, 404, f"rev {rev} not found")
+        return r["sha"]
+    sa, sb = get_sha(a), get_sha(b)
+    con.close()
+    ta = open(blob_get(sa), "rb").read()
+    tb = open(blob_get(sb), "rb").read()
+    try:
+        da = ta.decode("utf-8")
+        db_ = tb.decode("utf-8")
+        diff = list(difflib.unified_diff(da.splitlines(), db_.splitlines(), f"rev{a}", f"rev{b}", lineterm=""))
+        return {"object": path, "a": a, "b": b, "kind": "text", "diff": "\n".join(diff)[:20000]}
+    except UnicodeDecodeError:
+        return {"object": path, "a": a, "b": b, "kind": "binary", "sha_a": sa, "sha_b": sb,
+                "size_a": len(ta), "size_b": len(tb)}
+
+
+def op_evidence_add(body):
+    con = db()
+    eid = new_id("ev")
+    con.execute("INSERT INTO evidence(id,ticket,project,kind,payload,actor,created_at) VALUES(?,?,?,?,?,?,?)",
+                (eid, body.get("ticket"), body.get("project"), body.get("kind") or "result",
+                 json.dumps(body.get("payload") or {}, ensure_ascii=False), body.get("actor") or "agent", time.time()))
+    audit(con, body.get("actor") or "agent", "evidence.add", body.get("ticket") or "", {"id": eid, "kind": body.get("kind")})
+    con.close()
+    return {"evidence_id": eid}
+
+
+def op_evidence_list(body):
+    con = db()
+    q = "SELECT * FROM evidence WHERE 1=1"
+    args = []
+    for k in ("ticket", "project", "kind"):
+        if body.get(k):
+            q += f" AND {k}=?"
+            args.append(body[k])
+    q += " ORDER BY created_at DESC LIMIT ?"
+    args.append(int(body.get("limit") or 50))
+    rows = con.execute(q, args).fetchall()
+    con.close()
+    return {"evidence": [dict(r) for r in rows]}
+
+
+def op_changes(body):
+    project = body["project"]
+    since = body.get("since")
+    con = db()
+    q = """SELECT r.rev,r.sha,r.actor,r.ticket,r.message,r.created_at,o.path
+           FROM revisions r JOIN objects o ON o.id=r.object_id WHERE o.project=?"""
+    args = [project]
+    if since:
+        q += " AND r.created_at>?"
+        args.append(float(since))
+    q += " ORDER BY r.created_at DESC LIMIT ?"
+    args.append(int(body.get("limit") or 100))
+    rows = con.execute(q, args).fetchall()
+    leases = con.execute("""SELECT l.*, o.path FROM leases l JOIN objects o ON o.id=l.object_id WHERE o.project=?""",
+                         (project,)).fetchall()
+    con.close()
+    return {"changes": [dict(r) for r in rows], "active_leases": [dict(r) for r in leases]}
+
+
+def op_signoff(body):
+    con = db()
+    sid = new_id("sig")
+    con.execute("INSERT INTO signoffs(id,project,snapshot,actor,decision,note,created_at) VALUES(?,?,?,?,?,?,?)",
+                (sid, body.get("project"), body.get("snapshot"), body.get("actor") or "human",
+                 body.get("decision") or "approved", body.get("note") or "", time.time()))
+    audit(con, body.get("actor") or "human", "signoff", f"{body.get('project')}/{body.get('snapshot')}",
+          {"decision": body.get("decision"), "note": body.get("note")})
+    con.close()
+    return {"signoff_id": sid}
+
+
+def op_audit_list(body):
+    con = db()
+    rows = con.execute("SELECT ts,actor,action,target,detail FROM audit ORDER BY id DESC LIMIT ?",
+                       (int(body.get("limit") or 100),)).fetchall()
+    con.close()
+    return {"audit": [dict(r) for r in rows]}
+
+
+def op_context(body):
+    project = body["project"]
+    con = db()
+    objs = con.execute("SELECT path,current_rev,current_sha FROM objects WHERE project=?", (project,)).fetchall()
+    leases = con.execute("""SELECT l.*, o.path FROM leases l JOIN objects o ON o.id=l.object_id WHERE o.project=?""",
+                         (project,)).fetchall()
+    snaps = con.execute("SELECT name,created_at FROM snapshots WHERE project=? ORDER BY created_at DESC LIMIT 5", (project,)).fetchall()
+    ev = con.execute("SELECT ticket,kind,created_at FROM evidence WHERE project=? ORDER BY created_at DESC LIMIT 10", (project,)).fetchall()
+    con.close()
+    return {"project": project, "objects": [dict(o) for o in objs], "active_leases": [dict(l) for l in leases],
+            "recent_snapshots": [dict(s) for s in snaps], "recent_evidence": [dict(e) for e in ev],
+            "hint": "acquire lease before editing; checkin with base_rev; attach evidence; snapshot at milestones"}
+
+
+ROUTES = {
+    ("POST", "/project"): op_project_create,
+    ("POST", "/block"): op_block_create,
+    ("POST", "/checkout"): op_checkout,
+    ("POST", "/checkin"): op_checkin,
+    ("POST", "/lease/release"): op_lease_release,
+    ("POST", "/manifest"): op_manifest,
+    ("POST", "/snapshot"): op_snapshot,
+    ("POST", "/restore"): op_restore,
+    ("POST", "/history"): op_history,
+    ("POST", "/diff"): op_diff,
+    ("POST", "/evidence"): op_evidence_add,
+    ("GET", "/evidence"): op_evidence_list,
+    ("POST", "/changes"): op_changes,
+    ("POST", "/signoff"): op_signoff,
+    ("POST", "/context"): op_context,
+    ("GET", "/audit"): op_audit_list,
+}
+
+GET_MAP = {
+    "/audit": op_audit_list,
+    "/manifest": op_manifest,
+    "/history": op_history,
+    "/diff": op_diff,
+    "/changes": op_changes,
+    "/context": op_context,
+}
+
+
+class Handler(BaseHTTPRequestHandler):
+    server_version = "designctl/0.1"
+
+    def log_message(self, *a):
+        pass
+
+    def _send(self, code, obj):
+        b = json.dumps(obj, ensure_ascii=False, default=str).encode()
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+    def _auth(self):
+        t = token()
+        if not t:
+            return True
+        got = self.headers.get("X-Design-Token") or ""
+        if hmac.compare_digest(got, t):
+            return True
+        self._send(401, {"ok": False, "error": "unauthorized"})
+        return False
+
+    def do_GET(self):
+        u = urlparse(self.path)
+        if u.path == "/health":
+            return self._send(200, {"ok": True, "host": HOST, "port": PORT, "store": STORE})
+        if u.path == "/review":
+            return self._review_page(u)
+        if u.path == "/":
+            return self._send(200, {"name": "designctl", "api": sorted({p for _, p in ROUTES}),
+                                    "review": "/review?project=<name>", "health": "/health"})
+        if not self._auth():
+            return
+        handler = GET_MAP.get(u.path)
+        if handler:
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            try:
+                return self._send(200, {"ok": True, **handler(q)})
+            except ApiError as e:
+                return self._send(e.code, {"ok": False, "error": e.msg})
+        if u.path == "/evidence":
+            q = {k: v[0] for k, v in parse_qs(u.query).items()}
+            try:
+                return self._send(200, {"ok": True, **op_evidence_list(q)})
+            except ApiError as e:
+                return self._send(e.code, {"ok": False, "error": e.msg})
+        return self._send(404, {"ok": False, "error": "not found"})
+
+    def do_POST(self):
+        u = urlparse(self.path)
+        if not self._auth():
+            return
+        n = int(self.headers.get("Content-Length") or 0)
+        if n < 0 or n > MAX_BODY:
+            return self._send(413, {"ok": False, "error": "body too large"})
+        raw = self.rfile.read(n) if n else b"{}"
+        try:
+            body = json.loads(raw or b"{}")
+        except json.JSONDecodeError:
+            return self._send(400, {"ok": False, "error": "invalid json"})
+        handler = ROUTES.get(("POST", u.path))
+        if not handler:
+            return self._send(404, {"ok": False, "error": "not found"})
+        try:
+            return self._send(200, {"ok": True, **handler(body)})
+        except ApiError as e:
+            return self._send(e.code, {"ok": False, "error": e.msg})
+        except KeyError as e:
+            return self._send(400, {"ok": False, "error": f"missing field {e}"})
+        except Exception as e:
+            return self._send(500, {"ok": False, "error": f"{type(e).__name__}: {e}"})
+
+    def _review_page(self, u):
+        q = parse_qs(u.query)
+        project = (q.get("project") or [""])[0]
+        con = db()
+        rows = []
+        if project:
+            rows = con.execute("""SELECT r.rev,r.sha,r.actor,r.ticket,r.message,datetime(r.created_at,'unixepoch','localtime') t,o.path
+                                  FROM revisions r JOIN objects o ON o.id=r.object_id WHERE o.project=?
+                                  ORDER BY r.created_at DESC LIMIT 200""", (project,)).fetchall()
+        snaps = con.execute("SELECT name,actor,datetime(created_at,'unixepoch','localtime') t FROM snapshots WHERE project=? ORDER BY created_at DESC LIMIT 20", (project,)).fetchall() if project else []
+        sigs = con.execute("SELECT * FROM signoffs WHERE project=? ORDER BY created_at DESC LIMIT 20", (project,)).fetchall() if project else []
+        con.close()
+
+        def esc(s):
+            return str(s).replace("&", "&amp;").replace("<", "&lt;")
+
+        items = "".join(f"<li>[r{r['rev']}] {esc(r['path'])} — {esc(r['actor'])}/{esc(r['ticket'])}: "
+                        f"{esc(r['message'])} <span class=muted>{esc(r['t'])} sha={esc(r['sha'][:12])}</span></li>" for r in rows)
+        snap_items = "".join(f"<li>{esc(s['name'])} by {esc(s['actor'])} <span class=muted>{esc(s['t'])}</span></li>" for s in snaps)
+        sig_items = "".join(f"<li>{esc(s['snapshot'])} — {esc(s['decision'])} by {esc(s['actor'])}: {esc(s['note'])}</li>" for s in sigs)
+        html = f"""<!doctype html><meta charset=utf-8><title>designctl review — {esc(project)}</title>
+<style>body{{font:14px/1.5 system-ui,sans-serif;max-width:1000px;margin:2em auto;padding:0 1em}}
+.muted{{color:#888;font-size:.9em}} code{{background:#f4f4f4;padding:.1em .3em}}</style>
+<h1>designctl review <span class=muted>{esc(project) or "(specify ?project=)"}</span></h1>
+<h2>Changes</h2><ul>{items or '<li>none</li>'}</ul>
+<h2>Snapshots</h2><ul>{snap_items or '<li>none</li>'}</ul>
+<h2>Signoffs</h2><ul>{sig_items or '<li>none</li>'}</ul>
+<p class=muted>POST /signoff {{"project":"{esc(project)}","snapshot":"...","actor":"human","decision":"approved","note":"..."}} (token required)</p>"""
+        b = html.encode()
+        self.send_response(200)
+        self.send_header("Content-Type", "text/html; charset=utf-8")
+        self.send_header("Content-Length", str(len(b)))
+        self.end_headers()
+        self.wfile.write(b)
+
+
+def main():
+    init()
+    if not os.environ.get("DESIGNCTL_TOKEN") and not os.path.exists(TOKEN_FILE):
+        os.makedirs(os.path.dirname(TOKEN_FILE), exist_ok=True)
+        tok = uuid.uuid4().hex
+        with open(TOKEN_FILE, "w", encoding="utf-8") as f:
+            f.write(tok + "\n")
+        os.chmod(TOKEN_FILE, 0o600)
+    print(f"designctl on http://{HOST}:{PORT} store={STORE}", flush=True)
+    ThreadingHTTPServer((HOST, PORT), Handler).serve_forever()
+
+
+if __name__ == "__main__":
+    main()

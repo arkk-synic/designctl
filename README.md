@@ -1,0 +1,193 @@
+# designctl
+
+**AI-native design data management for high-concurrency chip development.**
+
+[English](README.md) · [日本語](README.ja.md) · [繁體中文](README.zh-TW.md)
+
+designctl is a small control plane that lets many AI agents work on the same chip project in parallel — without overwriting each other — while humans keep a review-and-approve seat.
+
+It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
+
+Status: **MVP (v0.1.0)**. File-level objects, single node, token auth. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+
+## Why
+
+A single engineer with a few agents is fine with directories and `git`. A **team of agents** is not:
+
+- two agents edit the same netlist and one silently wins;
+- a simulation result is quoted without knowing which revision produced it;
+- "restore the state before experiment 7" means digging through folders;
+- a human cannot tell what changed, who changed it, and whether it was reviewed.
+
+Commercial design-management systems (ClioSoft SOS, IC Manage, DesignSync, Perforce Methodics) solve this for human teams — but they are GUI-first, license-gated, and heavy. Agents need the opposite: a JSON API, fast leases, content hashes, and a machine-readable history. Humans need one thing: a readable review surface.
+
+designctl is that missing layer: **machine-first, human-checkable**.
+
+## What you get
+
+| Capability | What it means |
+|---|---|
+| Projects / blocks / objects | Organize a chip project into blocks and versioned objects (any path) |
+| Revisions | Every check-in creates an immutable content-addressed revision (sha256) |
+| **Write leases** | One writer per object; TTL lease; conflicting second writer gets `409` |
+| **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
+| **Snapshots** | Immutable `path -> revision` manifests; restore rebuilds the tree and verifies every sha256 |
+| **Evidence** | Attach simulation/verification results to a ticket and a revision |
+| **Machine context** | `GET /context` returns a compact state bundle for an LLM (objects, leases, snapshots, evidence) |
+| **Human review** | `/review?project=...` HTML page: changes, snapshots, signoffs; `POST /signoff` records approval |
+| **Audit** | Every write operation is recorded: actor, action, target, detail |
+| **No license, no daemon zoo** | One Python 3.9+ process, SQLite, local files; runs on a laptop |
+
+## Quickstart
+
+```bash
+git clone https://github.com/<you>/designctl.git
+cd designctl
+
+# start the server (creates a token at ~/.config/designctl/token on first run)
+python3 designctl.py
+# designctl on http://127.0.0.1:3091 store=~/.local/share/designctl/store
+
+# in another shell
+export DESIGNCTL_URL=http://127.0.0.1:3091
+export DESIGNCTL_TOKEN=$(cat ~/.config/designctl/token)
+CLI=./bin/designctl
+```
+
+Try the end-to-end demo (isolated store, random port):
+
+```bash
+./examples/demo.sh
+```
+
+### A minimal multi-agent session
+
+```bash
+$CLI init chip
+$CLI block chip amp
+
+# agent A: create an object and check in revision 1
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1 --create
+#   -> {"workspace_file": ".../workspaces/T1/amp/netlist.scs", ...}
+# edit the workspace file, then:
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 0 -m "initial netlist"
+#   -> {"rev": 1, "sha256": "a2e7..."}
+
+# agent B tries the same object while A still holds the lease
+$CLI checkout chip amp/netlist.scs --actor B --ticket T2
+#   -> 409 object locked by A ticket=T1 until ...
+
+# A edits, B/other agent pushed meanwhile: stale base is rejected
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 0 -m "stale"
+#   -> 409 conflict: current rev is 1, expected 0
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 1 -m "bias tweak"
+
+# milestone: snapshot + verified restore
+$CLI snapshot chip exp1 --actor A
+$CLI restore chip exp1
+#   -> {"verified": 1, "mismatches": []}
+
+# evidence + human signoff
+$CLI evidence chip --ticket T1 --kind sim --payload '{"gain_db": 60.2, "spec": "pass"}'
+$CLI signoff chip exp1 --actor human-syc --decision approved -m "reviewed"
+```
+
+Human review page: `http://127.0.0.1:3091/review?project=chip`.
+
+## Concurrency model
+
+1. **Lease before write.** `checkout` grants a TTL lease (default 900 s) on an object. A second writer gets `409` until the lease is released, renewed or expires.
+2. **Check in with a base.** `checkin` carries `base_rev`. If the object moved on, check-in fails with `409`, and the agent must re-read and retry.
+3. **Snapshot instead of "save the folder".** A snapshot is a recursive `path -> {rev, sha256}` manifest. `restore` rebuilds into a directory and verifies each blob hash.
+4. **Content-addressed blobs.** Identical content is stored once; revisions are immutable; restore is verifiable.
+5. **Evidence is data, not prose.** Results (`/chip` simulations, DRC/LVS logs, measurements) are JSON evidence linked to ticket + project; reviewers inspect evidence, not agent claims.
+6. **Audit everything.** Every write goes through the server and is recorded.
+
+## API overview
+
+All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API.md](docs/API.md).
+
+| Method | Path | Purpose |
+|---|---|---|
+| POST | `/project` | create project |
+| POST | `/block` | create block |
+| POST | `/checkout` | acquire lease + materialize workspace file |
+| POST | `/checkin` | commit a new revision (`base_rev` required) |
+| POST | `/lease/release` | drop a lease |
+| GET/POST | `/manifest` | current or snapshot manifest |
+| POST | `/snapshot` | create immutable snapshot |
+| POST | `/restore` | rebuild snapshot with sha256 verification |
+| GET/POST | `/history` | revision history of an object |
+| GET/POST | `/diff` | text/binary diff between two revisions |
+| POST/GET | `/evidence` | attach / query evidence |
+| GET/POST | `/changes` | recent changes + active leases |
+| GET/POST | `/context` | machine-readable state bundle for agents |
+| POST | `/signoff` | record a human approval/rejection |
+| GET | `/audit` | write-operation audit trail |
+| GET | `/review` | human review HTML page |
+| GET | `/health` | liveness |
+
+## Storage layout
+
+```
+$DESIGNCTL_STORE/                 (default ~/.local/share/designctl/store)
+├── design.db                     SQLite: projects, objects, revisions, leases, snapshots, evidence, audit
+├── blobs/<aa>/<sha256>           content-addressed objects
+├── workspaces/<ticket>/<path>    per-ticket work areas
+└── projects/<project>/restore-*  snapshot restore outputs
+```
+
+Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESIGNCTL_HOST`, `DESIGNCTL_PORT`.
+
+## Human workflow
+
+- Open `/review?project=<name>` to see changes, snapshots and signoffs.
+- Approve a milestone with `POST /signoff` (or `designctl signoff`); agents cannot self-sign.
+- Use the same CLI for manual inspect/restore/diff; no GUI client required.
+- Audit trail is append-only and available via `GET /audit`.
+
+## Design principles
+
+1. **Machine-first**: every operation is a JSON call or a JSON-emitting CLI; the web page is a read-only reviewer surface.
+2. **Humans review, not operate**: humans check changes/evidence and sign off; they do not need to babysit checkouts.
+3. **One source of truth**: the manifest is authoritative; agent scratch memory is not.
+4. **Lease + base revision**: prevent, detect and reject concurrent writes instead of merging silently.
+5. **Everything reproducible**: revisions and snapshots are content-addressed and verifiable.
+6. **Evidence over claims**: acceptance is based on attached, machine-checkable evidence.
+
+## Status and limitations
+
+- v0 is **file-level**; a Virutoso cellview is a multi-file object, and package-level transactions are roadmap work.
+- Single node, SQLite, token auth; no RBAC, no multi-site cache, no replication yet.
+- No branches/merge yet: linear revisions + snapshots.
+- Not a Git replacement: use Git for code/scripts, designctl for design data, link them by ticket/revision id.
+- Do not expose the port to the internet; put it behind an authenticated gateway if needed.
+
+## Roadmap
+
+1. cellview/package objects (Virtuoso/OA aware) + multi-file transactions
+2. branches, 3-way diff, merge policies
+3. regression gate: check-in triggers simulation/verification, pass required to snapshot promote
+4. RBAC (agent/human/service roles) and read-only tokens
+5. notifications (chat/email) for signoff and blockers
+6. multi-node store + garbage collection
+
+## Integrations
+
+- **Agents**: see [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md) for a recommended ticket workflow and a ready-to-paste prompt.
+- **EDA pipelines**: post simulation/verification metrics as evidence (`POST /evidence`); bind them to the revision that produced them.
+- **CI**: call `GET /manifest` to pin the exact design state for a build, and `POST /signoff` for human gates.
+
+## Contributing
+
+Issues and pull requests are welcome. Run the tests first:
+
+```bash
+python3 tests/test_designctl.py
+```
+
+This project is intentionally small: stdlib only, no build step, one server file plus one CLI. Keep it that way unless there is a strong reason.
+
+## License
+
+MIT — see [LICENSE](LICENSE).

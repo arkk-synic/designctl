@@ -1,0 +1,193 @@
+# designctl
+
+**為高併發晶片開發打造的 AI 原生設計資料管理系統。**
+
+[English](README.md) · [日本語](README.ja.md) · [繁體中文](README.zh-TW.md)
+
+designctl 是一個小型控制平面：讓多個 AI 代理能同時在同一個晶片專案上並行工作、不會互相覆蓋成果，同時保留一個「給人審查與核准」的位置。
+
+它不是 Git 的替代品。Git 管理程式碼，**designctl 管理設計資料**：netlist、cellview、layout 產物、模型、模擬 deck。每個物件都有內容尋址的版本、寫入租約、可重建的快照、可稽核的證據，以及人類可讀的審查頁面。
+
+狀態：**MVP (v0.1.0)**。檔案級物件、單節點、token 認證。適合代理編排與早期多代理實驗；還不是生產級簽核系統。
+
+## 為什麼需要
+
+一位工程師加幾個代理，用目錄和 `git` 就夠了。**一群代理**就不夠：
+
+- 兩個代理同時改同一份 netlist，其中一個悄悄勝出；
+- 引用了一個模擬結果，卻不知道是哪個版本產生的；
+- 「回到實驗 7 之前」只能翻資料夾；
+- 人看不出「改了什麼、誰改的、有沒有被審查」。
+
+商業設計資料管理（ClioSoft SOS、IC Manage、DesignSync、Perforce Methodics）是為人類團隊解決這些問題的，但以 GUI 為主、要授權、很重。代理需要的是相反的東西：JSON API、快速租約、內容雜湊、機器可讀的歷史。人只需要一件事：看得懂的審查畫面。
+
+designctl 就是補上的這一層：**機器優先、人可檢查**。
+
+## 功能
+
+| 能力 | 說明 |
+|---|---|
+| 專案 / block / 物件 | 把晶片專案整理成 block 與受版本控制的物件（任意路徑） |
+| 版本 | 每次 checkin 產生不可變的內容尋址版本（sha256） |
+| **寫入租約** | 一個物件同時只有一個寫者；TTL 租約；第二個寫者得到 `409` |
+| **樂觀 checkin** | `checkin` 必須帶 `base_rev`；版本已前進就 `409`，不會無聲覆蓋 |
+| **快照** | 不可變的 `path -> revision` manifest；restore 重建目錄並逐一驗證 sha256 |
+| **證據** | 把模擬/驗證結果掛到 ticket 與版本上 |
+| **機器上下文** | `GET /context` 回傳精簡狀態包（物件、租約、快照、證據）給 LLM |
+| **人類審查** | `/review?project=...` HTML 頁面：變更、快照、簽核；`POST /signoff` 記錄核准 |
+| **稽核** | 所有寫入操作記錄 actor/action/target/detail |
+| **無授權、無守護進程動物園** | 一個 Python 3.9+ 進程、SQLite、本地檔案；筆電可跑 |
+
+## 快速開始
+
+```bash
+git clone https://github.com/<you>/designctl.git
+cd designctl
+
+# 啟動伺服器（首次會建立 token 於 ~/.config/designctl/token）
+python3 designctl.py
+# designctl on http://127.0.0.1:3091 store=~/.local/share/designctl/store
+
+# 另一個終端
+export DESIGNCTL_URL=http://127.0.0.1:3091
+export DESIGNCTL_TOKEN=$(cat ~/.config/designctl/token)
+CLI=./bin/designctl
+```
+
+端到端示範（隔離儲存、隨機埠）：
+
+```bash
+./examples/demo.sh
+```
+
+### 多代理最小範例
+
+```bash
+$CLI init chip
+$CLI block chip amp
+
+# 代理 A：建立物件並 checkin 版本 1
+$CLI checkout chip amp/netlist.scs --actor A --ticket T1 --create
+#   -> {"workspace_file": ".../workspaces/T1/amp/netlist.scs", ...}
+# 編輯工作區檔案後：
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 0 -m "initial netlist"
+#   -> {"rev": 1, "sha256": "a2e7..."}
+
+# A 仍持有租約時，代理 B 要求同一物件
+$CLI checkout chip amp/netlist.scs --actor B --ticket T2
+#   -> 409 object locked by A ticket=T1 until ...
+
+# A 編輯期間版本被推進：舊 base 被拒
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 0 -m "stale"
+#   -> 409 conflict: current rev is 1, expected 0
+$CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 1 -m "bias tweak"
+
+# 里程碑：快照 + 驗證式還原
+$CLI snapshot chip exp1 --actor A
+$CLI restore chip exp1
+#   -> {"verified": 1, "mismatches": []}
+
+# 證據 + 人類簽核
+$CLI evidence chip --ticket T1 --kind sim --payload '{"gain_db": 60.2, "spec": "pass"}'
+$CLI signoff chip exp1 --actor human-syc --decision approved -m "reviewed"
+```
+
+人類審查頁：`http://127.0.0.1:3091/review?project=chip`。
+
+## 並行模型
+
+1. **寫入前先取租約**。`checkout` 取得 TTL 租約（預設 900 秒）；第二個寫者得到 `409`，直到租約釋放、續租或到期。
+2. **帶 base 才能 checkin**。`checkin` 攜帶 `base_rev`；物件已前進就 `409`，代理必須重新讀取再試。
+3. **用快照，而不是「複製整個資料夾」**。快照是遞迴的 `path -> {rev, sha256}` manifest；`restore` 重建到目錄並逐一驗證 blob 雜湊。
+4. **內容尋址 blob**。相同內容只存一份；版本不可變；還原可驗證。
+5. **證據是資料，不是文章**。結果（模擬、DRC/LVS 日誌、量測）是掛在 ticket + 專案上的 JSON 證據；審查看證據，不看代理的自述。
+6. **全量稽核**。所有寫入都經伺服器記錄。
+
+## API 概覽
+
+全部 JSON；認證標頭 `X-Design-Token`。完整參考：[docs/API.md](docs/API.md)。
+
+| 方法 | 路徑 | 用途 |
+|---|---|---|
+| POST | `/project` | 建立專案 |
+| POST | `/block` | 建立 block |
+| POST | `/checkout` | 取得租約 + 把檔案展開到工作區 |
+| POST | `/checkin` | 提交新版本（必須帶 `base_rev`） |
+| POST | `/lease/release` | 釋放租約 |
+| GET/POST | `/manifest` | 目前或快照 manifest |
+| POST | `/snapshot` | 建立不可變快照 |
+| POST | `/restore` | 依快照重建並驗證 sha256 |
+| GET/POST | `/history` | 物件版本歷史 |
+| GET/POST | `/diff` | 兩版本 diff（文字/二進位） |
+| POST/GET | `/evidence` | 寫入/查詢證據 |
+| GET/POST | `/changes` | 近期變更 + 活躍租約 |
+| GET/POST | `/context` | 給代理的機器可讀狀態包 |
+| POST | `/signoff` | 記錄人類核准/駁回 |
+| GET | `/audit` | 寫入稽核軌跡 |
+| GET | `/review` | 人類審查 HTML |
+| GET | `/health` | 健康檢查 |
+
+## 儲存結構
+
+```
+$DESIGNCTL_STORE/                 (預設 ~/.local/share/designctl/store)
+├── design.db                     SQLite：專案/物件/版本/租約/快照/證據/稽核
+├── blobs/<aa>/<sha256>           內容尋址物件
+├── workspaces/<ticket>/<path>    每張 ticket 的工作區
+└── projects/<project>/restore-*  快照還原輸出
+```
+
+環境變數：`DESIGNCTL_STORE`、`DESIGNCTL_TOKEN_FILE`、`DESIGNCTL_TOKEN`、`DESIGNCTL_HOST`、`DESIGNCTL_PORT`。
+
+## 人類工作流
+
+- 開 `/review?project=<name>` 看變更、快照、簽核。
+- 用 `POST /signoff`（或 `designctl signoff`）核准里程碑；代理不能自簽。
+- 手動檢查/還原/diff 用同一套 CLI，不需要 GUI 客戶端。
+- 稽核軌跡只可追加，透過 `GET /audit` 取得。
+
+## 設計原則
+
+1. **機器優先**：每個操作都是 JSON 呼叫或輸出 JSON 的 CLI；網頁只是唯讀審查面。
+2. **人負責審查，不負責操作**：人看變更與證據並簽核，不需要照顧 checkout。
+3. **單一真相**：manifest 是權威；代理的私有記憶不是。
+4. **租約 + base 版本**：並行寫入用預防、偵測、拒絕，而不是無聲合併。
+5. **一切可重現**：版本與快照都是內容尋址且可驗證。
+6. **證據優先於主張**：驗收看附加的、機器可檢核的證據。
+
+## 狀態與限制
+
+- v0 是**檔案級**；Virtuoso cellview 是多檔案物件，套件級交易在路線圖中。
+- 單節點、SQLite、token 認證；尚無 RBAC、多站點快取、複寫。
+- 尚無分支/合併：線性版本 + 快照。
+- 不是 Git 替代品：程式碼/腳本用 Git，設計資料用 designctl，以 ticket/版本 id 關聯。
+- 不要對外網開放連接埠；必要時放在有認證的閘道後面。
+
+## 路線圖
+
+1. cellview/套件物件（支援 Virtuoso/OA）+ 多檔案交易
+2. 分支、3-way diff、合併策略
+3. 回歸門檻：checkin 觸發模擬/驗證，通過才能晉升快照
+4. RBAC（agent/human/service 角色）與唯讀 token
+5. 通知（聊天/郵件）用於簽核與阻塞
+6. 多節點儲存 + 垃圾回收
+
+## 整合
+
+- **代理**：見 [docs/AGENT-INTEGRATION.md](docs/AGENT-INTEGRATION.md)，有建議的 ticket 工作流與可直接貼上的提示詞。
+- **EDA 流程**：把模擬/驗證指標以證據寫入（`POST /evidence`），綁定產生它們的版本。
+- **CI**：用 `GET /manifest` 鎖定精確設計狀態，用 `POST /signoff` 做人類關卡。
+
+## 貢獻
+
+歡迎 Issue 與 Pull Request。先跑測試：
+
+```bash
+python3 tests/test_designctl.py
+```
+
+本專案刻意保持精簡：只用標準庫、無建置步驟、一個伺服器檔 + 一個 CLI。除非有強烈理由，請維持這個原則。
+
+## 授權
+
+MIT — 見 [LICENSE](LICENSE)。

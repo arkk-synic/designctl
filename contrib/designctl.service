@@ -1,0 +1,18 @@
+# systemd user unit template. Adjust ExecStart path to your checkout.
+#   mkdir -p ~/.config/systemd/user
+#   cp contrib/designctl.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload && systemctl --user enable --now designctl.service
+[Unit]
+Description=designctl - AI-native design data management
+After=network.target
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/env python3 %h/designctl/designctl.py
+Environment=DESIGNCTL_STORE=%h/.local/share/designctl/store
+Environment=DESIGNCTL_PORT=3091
+Restart=always
+RestartSec=3
+
+[Install]
+WantedBy=default.target

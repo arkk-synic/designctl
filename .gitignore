@@ -1,0 +1,11 @@
+__pycache__/
+*.py[cod]
+*.egg-info/
+.store/
+store/
+*.db
+*.db-wal
+*.db-shm
+token
+.DS_Store
+.venv/
