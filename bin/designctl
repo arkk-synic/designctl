@@ -326,9 +326,27 @@ def main():
             emit(call("GET", f"/audit?limit={arg(rest, '--limit', 100)}"))
         elif cmd == "gate":
             if len(rest) >= 2 and rest[0] == "set":
-                cmdline = arg(rest, "--command") or (rest[2] if len(rest) > 2 else "")
-                emit(call("POST", "/gate", {"project": rest[1], "command": cmdline,
-                                            "enabled": "--disable" not in rest, "actor": actor}))
+                cmdline = arg(rest, "--command")
+                if cmdline is None and len(rest) > 2:
+                    cmdline = rest[2]
+                body = {"project": rest[1], "command": cmdline or "",
+                        "enabled": "--disable" not in rest, "actor": actor}
+                req = {}
+                if arg(rest, "--require-version"):
+                    req["version"] = arg(rest, "--require-version")
+                if arg(rest, "--require-process-code"):
+                    req["process_code"] = arg(rest, "--require-process-code")
+                ropts = arg_all(rest, "--require-option")
+                if ropts:
+                    req["options"] = {}
+                    for spec in ropts:
+                        k, v = spec.split("=", 1)
+                        req["options"][k] = v
+                if arg(rest, "--require-corners"):
+                    req["corners_include"] = [c.strip() for c in arg(rest, "--require-corners").split(",") if c.strip()]
+                if req:
+                    body["require"] = req
+                emit(call("POST", "/gate", body))
             elif rest and rest[0] == "get":
                 emit(call("GET", f"/gate?project={rest[1]}"))
             else:
