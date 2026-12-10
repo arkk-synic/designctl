@@ -1117,6 +1117,119 @@ class ProcessTest(unittest.TestCase):
         # invalid process rejected
         self.assertEqual(self.call("POST", "/process", {"project": "proj_a", "process": {}})["http"], 400)
 
+class PdkRegistryTest(unittest.TestCase):
+    """Read-only PDK registry, option validation, drift detection and confirmation."""
+
+    @classmethod
+    def setUpClass(cls):
+        cls.tmp = tempfile.TemporaryDirectory(prefix="designctl-pdk-")
+        cls.root = os.path.join(cls.tmp.name, "pdk_tsmc180")
+        os.makedirs(os.path.join(cls.root, "models"), exist_ok=True)
+        cls.model = os.path.join(cls.root, "models", "c018.scs")
+        with open(cls.model, "w") as f:
+            f.write("model c018\n")
+        cls.port = free_port()
+        cls.url = f"http://127.0.0.1:{cls.port}"
+        tokens = {"tokens": [{"token": "adm", "roles": ["admin"]}, {"token": "wr", "roles": ["writer"]}]}
+        tf = os.path.join(cls.tmp.name, "tokens.json")
+        with open(tf, "w") as f:
+            json.dump(tokens, f)
+        cls.env = dict(os.environ, DESIGNCTL_STORE=os.path.join(cls.tmp.name, "store"),
+                       DESIGNCTL_TOKEN_FILE=tf, DESIGNCTL_PORT=str(cls.port))
+        cls.env.pop("DESIGNCTL_TOKEN", None)
+        cls.proc = subprocess.Popen([sys.executable, SERVER], env=cls.env,
+                                    stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        for _ in range(100):
+            try:
+                urllib.request.urlopen(cls.url + "/health", timeout=2)
+                return
+            except Exception:
+                time.sleep(0.1)
+        raise RuntimeError("server did not start")
+
+    @classmethod
+    def tearDownClass(cls):
+        cls.proc.terminate()
+        cls.proc.wait(timeout=10)
+        cls.tmp.cleanup()
+
+    def call(self, token, method, path, body=None):
+        data = json.dumps(body).encode() if body is not None else None
+        req = urllib.request.Request(self.url + path, data=data, method=method,
+                                     headers={"Content-Type": "application/json", "X-Design-Token": token})
+        try:
+            with urllib.request.urlopen(req, timeout=10) as r:
+                return json.loads(r.read().decode())
+        except urllib.error.HTTPError as e:
+            d = json.loads(e.read().decode())
+            d["http"] = e.code
+            return d
+
+    def test_pdk_registry_and_drift(self):
+        # writer cannot register a PDK
+        reg = {"name": "tsmc180bcd_gen2", "version": "v1p6b", "root": self.root,
+               "files": [self.model], "models": self.model,
+               "options": {"metal_stack": ["1P5M", "1P6M"], "mim_cap": ["MIM_1fF", "MIM_2fF"]}}
+        self.assertEqual(self.call("wr", "POST", "/pdk", reg)["http"], 403)
+        r = self.call("adm", "POST", "/pdk", dict(reg, actor="human"))
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(self.call("adm", "POST", "/pdk", reg)["http"], 409)
+        pdks = self.call("adm", "GET", "/pdks?name=tsmc180bcd_gen2")["pdks"]
+        self.assertEqual(len(pdks), 1)
+        pdk_id = pdks[0]["id"]
+        self.assertTrue(pdks[0]["integrity"]["ok"])
+
+        # project process must reference the registered PDK and use allowed options
+        self.assertTrue(self.call("adm", "POST", "/project", {"name": "pdkproj", "actor": "human"})["ok"])
+        bad = {"name": "tsmc180bcd_gen2", "version": "v1p6b", "pdk_id": pdk_id,
+               "options": {"metal_stack": "2P5M"}}
+        self.assertEqual(self.call("adm", "POST", "/process", {"project": "pdkproj", "process": bad})["http"], 400)
+        nover = {"name": "tsmc180bcd_gen2", "pdk_id": pdk_id}
+        self.assertEqual(self.call("adm", "POST", "/process", {"project": "pdkproj", "process": nover})["http"], 400)
+        okproc = {"name": "tsmc180bcd_gen2", "version": "v1p6b", "pdk_id": pdk_id,
+                  "process_code": "T18BCD", "options": {"metal_stack": "1P6M", "mim_cap": "MIM_2fF"},
+                  "corners": ["tt", "ff", "ss"]}
+        r = self.call("adm", "POST", "/process", {"project": "pdkproj", "process": okproc})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["process"]["process_code"], "T18BCD")
+        self.assertTrue(r["process"]["integrity"]["ok"])
+        self.assertEqual(r["process"]["confirmed_by"], "human")
+
+        # sim check-in is stamped with the full process/options
+        self.assertTrue(self.call("wr", "POST", "/library", {"project": "pdkproj", "name": "sim", "kind": "sim"})["ok"])
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "pdkproj", "path": "sim/tt",
+                                                              "actor": "A", "ticket": "T1", "create": True,
+                                                              "library": "sim"})["ok"])
+        wf = os.path.join(self.tmp.name, "store", "workspaces", "T1", "sim", "tt")
+        os.makedirs(os.path.dirname(wf), exist_ok=True)
+        with open(wf, "w") as f:
+            f.write("deck\n")
+        r = self.call("wr", "POST", "/checkin", {"project": "pdkproj", "path": "sim/tt", "actor": "A",
+                                                 "ticket": "T1", "base_rev": 0, "message": "sim"})
+        self.assertTrue(r["ok"], r)
+        self.assertEqual(r["process"]["options"]["metal_stack"], "1P6M")
+        # tamper with the PDK model -> drift blocks sim check-in until force/re-confirm
+        with open(self.model, "a") as f:
+            f.write("// tampered\n")
+        self.assertTrue(self.call("wr", "POST", "/checkout", {"project": "pdkproj", "path": "sim/tt",
+                                                              "actor": "A", "ticket": "T2"})["ok"])
+        wf2 = os.path.join(self.tmp.name, "store", "workspaces", "T2", "sim", "tt")
+        os.makedirs(os.path.dirname(wf2), exist_ok=True)
+        with open(wf2, "w") as f:
+            f.write("deck v2\n")
+        r = self.call("wr", "POST", "/checkin", {"project": "pdkproj", "path": "sim/tt", "actor": "A",
+                                                 "ticket": "T2", "base_rev": 1, "message": "sim2"})
+        self.assertEqual(r["http"], 409)
+        self.assertIn("PDK files changed", r["error"])
+        # re-confirming the process notices the drift; force records it explicitly
+        r = self.call("adm", "POST", "/process", {"project": "pdkproj", "process": okproc})
+        self.assertFalse(r["process"]["integrity"]["ok"])
+        r = self.call("wr", "POST", "/checkin", {"project": "pdkproj", "path": "sim/tt", "actor": "A",
+                                                 "ticket": "T2", "base_rev": 1, "message": "sim2",
+                                                 "force_pdk": True})
+        self.assertTrue(r["ok"], r)
+        self.assertFalse(r["process"]["integrity"]["ok"])
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)

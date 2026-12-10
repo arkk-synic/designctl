@@ -22,14 +22,20 @@ project: chip
 
 ## Process / PDK binding
 
-The process is bound to the **project**, not to a library:
+The PDK is a **read-only, confirmed input**. Register it once as admin (with allowed options such as
+metal stack and MIM capacitor), then bind the project process to a specific version and option set:
 
 ```bash
-designctl process set chip --name tsmc180bcd_gen2 --version v1p6b \
-  --pdk /home/syc/pdk/tsmc180bcd_gen2 \
-  --models /home/syc/pdk/tsmc180bcd_gen2/v1p6b/models/spectre/c018bcd_gen2_v1d6.scs \
-  --corners tt,ff,ss
+designctl pdk register tsmc180bcd_gen2 v1p6b --root /home/syc/pdk/tsmc180bcd_gen2 \
+  --files=/home/syc/pdk/tsmc180bcd_gen2/v1p6b/models/spectre/c018bcd_gen2_v1d6.scs \
+  --option metal_stack=1P5M,1P6M --option mim_cap=MIM_1fF,MIM_2fF
+
+designctl process set chip --name tsmc180bcd_gen2 --version v1p6b --process-code T18BCD \
+  --option metal_stack=1P6M --option mim_cap=MIM_2fF --corners tt,ff,ss
 ```
+
+`process get` must show the version, options and `integrity.ok`. If PDK files change, check-in is
+blocked until the process is re-confirmed.
 
 Every new revision is stamped with the project process (`process` in the revision; visible via
 `designctl note`), and every snapshot captures it. Changing the process affects new revisions only.

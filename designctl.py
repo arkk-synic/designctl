@@ -46,6 +46,9 @@ CREATE TABLE IF NOT EXISTS objects(id TEXT PRIMARY KEY, project TEXT, block TEXT
   current_rev INTEGER DEFAULT 0, current_sha TEXT, updated_at REAL, library TEXT, UNIQUE(project,path));
 CREATE TABLE IF NOT EXISTS libraries(id TEXT PRIMARY KEY, project TEXT, name TEXT, kind TEXT,
   created_at REAL, created_by TEXT, description TEXT, UNIQUE(project,name));
+CREATE TABLE IF NOT EXISTS pdks(id TEXT PRIMARY KEY, name TEXT, version TEXT, root TEXT, models TEXT,
+  files TEXT, options TEXT, status TEXT, registered_at REAL, registered_by TEXT, notes TEXT,
+  UNIQUE(name,version));
 CREATE TABLE IF NOT EXISTS revisions(id TEXT PRIMARY KEY, object_id TEXT, rev INTEGER, sha TEXT, size INTEGER,
   actor TEXT, ticket TEXT, message TEXT, created_at REAL, parents TEXT, branch TEXT DEFAULT 'main',
   note TEXT, refs TEXT, process TEXT);
@@ -101,7 +104,8 @@ ROLE_RULES = {
     # path: allowed roles for writes (GET always allows any authenticated role)
     "/project": {"admin", "writer"},
     "/library": {"admin", "writer"},
-    "/process": {"admin", "writer"},
+    "/pdk": {"admin"},
+    "/process": {"admin"},
     "/block": {"admin", "writer"},
     "/checkout": {"admin", "writer", "reader"},
     "/checkin": {"admin", "writer"},
@@ -360,7 +364,81 @@ def require_library(con, project, name):
     return row
 
 
-PROCESS_FIELDS = ("name", "version", "pdk", "models", "corners")
+PROCESS_FIELDS = ("name", "version", "pdk", "models", "corners", "process_code", "pdk_id", "options")
+
+
+def get_pdk(con, pdk_id=None, name=None, version=None):
+    if pdk_id:
+        return con.execute("SELECT * FROM pdks WHERE id=?", (pdk_id,)).fetchone()
+    if name and version:
+        return con.execute("SELECT * FROM pdks WHERE name=? AND version=?", (name, version)).fetchone()
+    return None
+
+
+def pdk_integrity(pdk):
+    """Verify the registered PDK key files are unchanged. Read-only by design."""
+    files = []
+    try:
+        files = json.loads(pdk["files"] or "[]")
+    except json.JSONDecodeError:
+        pass
+    out = {"pdk": f"{pdk['name']}@{pdk['version']}", "ok": True, "checked": 0, "mismatched": []}
+    for item in files:
+        path = item.get("path") if isinstance(item, dict) else str(item)
+        if not path:
+            continue
+        out["checked"] += 1
+        want = item.get("sha256") if isinstance(item, dict) else None
+        if not os.path.exists(path):
+            out["ok"] = False
+            out["mismatched"].append({"path": path, "reason": "missing", "expected": want})
+            continue
+        got = sha256_file(path)
+        if want and got != want:
+            out["ok"] = False
+            out["mismatched"].append({"path": path, "reason": "sha256-changed", "expected": want, "actual": got})
+    return out
+
+
+def bind_process(con, project, raw, actor, require_version=True):
+    """Validate and finalize a project process binding (PDK reference + variants)."""
+    process = normalize_process(raw)
+    require(process is not None, 400, "process required")
+    if require_version:
+        require(process.get("version"), 400, "process.version is required (PDK release)")
+    pdk = None
+    if process.get("pdk_id"):
+        pdk = get_pdk(con, pdk_id=process["pdk_id"])
+        require(pdk is not None, 404, "registered PDK not found")
+        process["pdk_id"] = pdk["id"]
+        process.setdefault("name", pdk["name"])
+        process.setdefault("version", pdk["version"])
+    elif process.get("name") and process.get("version"):
+        pdk_row = get_pdk(con, name=process["name"], version=process["version"])
+        if pdk_row:
+            pdk = pdk_row
+            process["pdk_id"] = pdk_row["id"]
+    if pdk is not None:
+        allowed = {}
+        try:
+            allowed = json.loads(pdk["options"] or "{}")
+        except json.JSONDecodeError:
+            allowed = {}
+        chosen = process.get("options") or {}
+        require(isinstance(chosen, dict), 400, "process.options must be an object")
+        for key, values in allowed.items():
+            if key not in chosen:
+                continue
+            require(chosen[key] in values, 400,
+                    f"option {key}={chosen[key]!r} not in allowed {values}")
+        process["options"] = chosen
+        process["integrity"] = pdk_integrity(pdk)
+        process["pdk_registered"] = True
+    else:
+        process["pdk_registered"] = False
+    process["confirmed_by"] = actor
+    process["confirmed_at"] = time.time()
+    return process
 
 
 def normalize_process(raw):
@@ -371,10 +449,14 @@ def normalize_process(raw):
     name = str(raw.get("name") or "").strip()
     require(name, 400, "process.name is required")
     out = {"name": name}
-    for key in ("version", "pdk", "models", "notes"):
+    for key in ("version", "pdk", "models", "notes", "pdk_id", "process_code"):
         val = raw.get(key)
         if val not in (None, ""):
             out[key] = str(val)
+    options = raw.get("options")
+    if options is not None:
+        require(isinstance(options, dict), 400, "process.options must be an object")
+        out["options"] = {str(k): v for k, v in options.items()}
     corners = raw.get("corners")
     if corners:
         require(isinstance(corners, list), 400, "process.corners must be a list")
@@ -670,17 +752,81 @@ def op_verify(body):
     return verify_store(body.get("store") or STORE)
 
 
+# ---------------- read-only PDK registry ----------------
+
+def op_pdk_register(body):
+    name = (body.get("name") or "").strip()
+    version = (body.get("version") or "").strip()
+    require(re.fullmatch(r"[A-Za-z0-9._-]{1,80}", name or ""), 400, "invalid PDK name")
+    require(version, 400, "version required")
+    root = body.get("root")
+    require(root and os.path.isdir(root), 400, "root must be an existing PDK directory")
+    files = body.get("files") or []
+    require(isinstance(files, list), 400, "files must be a list")
+    recorded = []
+    for path in files:
+        path = str(path)
+        entry = {"path": path}
+        if os.path.exists(path):
+            entry["sha256"] = sha256_file(path)
+        recorded.append(entry)
+    options = body.get("options") or {}
+    require(isinstance(options, dict), 400, "options must be an object of allowed values")
+    for key, vals in options.items():
+        require(isinstance(vals, list) and vals, 400, f"options[{key}] must be a non-empty list")
+    con = db()
+    require(get_pdk(con, name=name, version=version) is None, 409, "PDK already registered")
+    pid = new_id("pdk")
+    con.execute("INSERT INTO pdks(id,name,version,root,models,files,options,status,registered_at,registered_by,notes) "
+                "VALUES(?,?,?,?,?,?,?,'active',?,?,?)",
+                (pid, name, version, root, body.get("models"), json.dumps(recorded, ensure_ascii=False),
+                 json.dumps(options, ensure_ascii=False), time.time(),
+                 body.get("actor") or "human", body.get("notes") or ""))
+    audit(con, body.get("actor") or "human", "pdk.register", f"{name}@{version}",
+          {"root": root, "files": recorded, "options": options})
+    con.close()
+    return {"id": pid, "name": name, "version": version, "status": "active",
+            "files": recorded, "options": options}
+
+
+def op_pdk_list(body):
+    con = db()
+    sql = "SELECT * FROM pdks"
+    params = []
+    where = []
+    if body.get("name"):
+        where.append("name=?")
+        params.append(body["name"])
+    if body.get("version"):
+        where.append("version=?")
+        params.append(body["version"])
+    if where:
+        sql += " WHERE " + " AND ".join(where)
+    sql += " ORDER BY registered_at DESC"
+    rows = con.execute(sql, params).fetchall()
+    out = []
+    for r in rows:
+        out.append({"id": r["id"], "name": r["name"], "version": r["version"], "root": r["root"],
+                    "status": r["status"], "registered_by": r["registered_by"],
+                    "options": json.loads(r["options"] or "{}"),
+                    "files": json.loads(r["files"] or "[]"),
+                    "integrity": pdk_integrity(r)})
+    con.close()
+    return {"pdks": out}
+
+
 # ---------------- process (PDK) binding ----------------
 
 def op_process_set(body):
     project = body["project"]
-    process = normalize_process(body.get("process") or {k: body.get(k) for k in PROCESS_FIELDS})
-    require(process is not None, 400, "process required")
+    actor = body.get("actor") or "human"
     con = db()
     require(con.execute("SELECT 1 FROM projects WHERE name=?", (project,)).fetchone(), 404, "no project")
+    process = bind_process(con, project,
+                           body.get("process") or {k: body.get(k) for k in PROCESS_FIELDS}, actor)
     con.execute("UPDATE projects SET process=? WHERE name=?",
                 (json.dumps(process, ensure_ascii=False), project))
-    audit(con, body.get("actor") or "human", "process.set", project, process)
+    audit(con, actor, "process.set", project, process)
     con.close()
     return {"project": project, "process": process}
 
@@ -737,7 +883,8 @@ def op_project_create(body):
         con.close()
         raise ApiError(409, "project exists")
     pid = new_id("prj")
-    process = normalize_process(body.get("process"))
+    process = bind_process(con, name, body.get("process"), body.get("actor") or "human",
+                           require_version=False) if body.get("process") else None
     con.execute("INSERT INTO projects(id,name,created_at,meta,process) VALUES(?,?,?,?,?)",
                 (pid, name, time.time(), json.dumps(body.get("meta") or {}, ensure_ascii=False),
                  json.dumps(process, ensure_ascii=False) if process else None))
@@ -921,6 +1068,16 @@ def op_checkin(body):
     require(lease["holder"] == actor and lease["ticket"] == ticket, 409, "lease held by someone else")
     process = (normalize_process(body.get("process")) if body.get("process") is not None
                else project_process(con, project))
+    if process and process.get("pdk_id"):
+        pdk_row = get_pdk(con, pdk_id=process["pdk_id"])
+        if pdk_row is not None:
+            live = pdk_integrity(pdk_row)
+            process["integrity"] = live
+            if not live["ok"] and not bool(body.get("force_pdk")):
+                con.close()
+                raise ApiError(409, "PDK files changed since confirmation: " +
+                               ", ".join(m["path"] + " (" + m["reason"] + ")" for m in live["mismatched"][:5]) +
+                               "; re-confirm with process set (or pass force_pdk=true with a documented note)")
     head_rev, head_sha = branch_head(con, obj["id"], branch)
     base = body.get("base_rev")
     if not force and base is not None and int(base) != head_rev:
@@ -1724,6 +1881,8 @@ def op_lease_takeover(body):
 
 ROUTES = {
     ("POST", "/project"): op_project_create,
+    ("POST", "/pdk"): op_pdk_register,
+    ("GET", "/pdks"): op_pdk_list,
     ("POST", "/process"): op_process_set,
     ("GET", "/process"): op_process_get,
     ("POST", "/library"): op_library_create,
@@ -1771,6 +1930,7 @@ GET_MAP = {
     "/branches": op_branch_list,
     "/libraries": op_library_list,
     "/process": op_process_get,
+    "/pdks": op_pdk_list,
     "/generations": op_generations,
     "/verify": op_verify,
     "/manifest": op_manifest,
@@ -1782,7 +1942,7 @@ GET_MAP = {
 
 
 class Handler(BaseHTTPRequestHandler):
-    server_version = "designctl/0.10"
+    server_version = "designctl/0.11"
 
     def log_message(self, *a):
         pass

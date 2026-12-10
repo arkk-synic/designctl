@@ -8,7 +8,7 @@ designctl is a small control plane that lets many AI agents work on the same chi
 
 It is not a replacement for Git. Git manages code; **designctl manages design data**: netlists, cellviews, layout artifacts, models, simulation decks. Every object has content-addressed revisions, a write lease, snapshots you can rebuild, evidence you can audit, and a review page a human can read.
 
-Status: **MVP (v0.10.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
+Status: **MVP (v0.11.0)**. File/package objects, branches with merge preview + conflict detection, checkout/checkin modes with wait/takeover, revert/rollback, backup & restore with verification, gates, roles, snapshot diff, GC. Single node. Good for agent orchestration and early multi-agent experiments; not yet a production signoff system.
 
 ## Why
 
@@ -40,6 +40,7 @@ designctl is that missing layer: **machine-first, human-checkable**.
 | **No-op check-in** | Checking in unchanged content releases the lease and creates no revision |
 | **Optimistic check-in** | `checkin` must pass `base_rev`; stale base gets `409` — no silent overwrite |
 | **Snapshots** | Immutable `path -> revision` manifests; restore rebuilds the tree and verifies every sha256 |
+| **Read-only PDK registry** | PDKs are registered once (admin only) with root, key files (+sha256), version and allowed options (metal stack, MIM cap, ...); designers and agents can only use them |
 | **Project-bound process (PDK)** | Each project binds its own process/PDK (name, version, pdk path, corners); sim revisions and snapshots are stamped with the process they used |
 | **Analog library taxonomy** | Projects can define `circuit` / `tb` / `sim` libraries; objects belong to a library; sim revisions pin the circuit + tb revisions they ran against (`refs`) |
 | **Change notes (Markdown)** | Every revision can carry a Markdown note: problem, requirement, change, why, verification; queryable per revision and shown in the review page |
@@ -147,6 +148,35 @@ blocks the new revision. Snapshot promotion can require that the gate passed aft
 $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
+```
+
+## PDK is a read-only, confirmed input
+
+A PDK is **not editable** through designctl and not every role can register one. It is a controlled
+reference:
+
+- `pdk register` is **admin only**: name (process code), version, root, key files (sha256 recorded),
+  and the allowed **options** for that process.
+- Project process binding must name a **version** and choose options explicitly; unknown option values
+  are rejected. Example options: `metal_stack=1P6M`, `mim_cap=MIM_2fF`.
+- `process set` is **admin only** and records `confirmed_by` / `confirmed_at` — the explicit
+  confirmation of "this project uses this PDK release with these options".
+- Editing the PDK files after registration is **detected** (`sha256` drift). A drifted PDK blocks
+  check-in (`409`) until the process is re-confirmed; a deliberate override requires `force_pdk` and a
+  documented change note.
+- PDK files themselves never enter the store; designctl only records paths + hashes.
+
+```bash
+# admin registers the PDK once (read-only afterwards)
+designctl pdk register tsmc180bcd_gen2 v1p6b --root /home/syc/pdk/tsmc180bcd_gen2 \
+  --files=/home/syc/pdk/.../c018.scs \
+  --option metal_stack=1P5M,1P6M --option mim_cap=MIM_1fF,MIM_2fF
+
+# project owner confirms the exact PDK release + options
+designctl process set chip --name tsmc180bcd_gen2 --version v1p6b \
+  --process-code T18BCD --option metal_stack=1P6M --option mim_cap=MIM_2fF \
+  --corners tt,ff,ss
+designctl process get chip     # shows options, confirmed_by/at, integrity
 ```
 
 ## Project-bound process (PDK)
@@ -327,7 +357,9 @@ All endpoints are JSON. Auth: header `X-Design-Token`. Full reference: [docs/API
 | POST | `/project` | create project |
 | POST | `/block` | create block |
 | POST | `/checkout` | checkout: `mode=read/write`, `rev=N`, `paths=[...]` batch, `branch` |
-| POST | `/process` | set the project process/PDK binding |
+| POST | `/pdk` | register a PDK (admin only; read-only afterwards) |
+| GET | `/pdks` | list registered PDKs with integrity status |
+| POST | `/process` | confirm the project process/PDK binding (admin) |
 | GET | `/process` | read the project process binding |
 | POST | `/library` | create a circuit/tb/sim library |
 | GET | `/libraries` | list libraries with object counts |
@@ -407,6 +439,7 @@ Environment: `DESIGNCTL_STORE`, `DESIGNCTL_TOKEN_FILE`, `DESIGNCTL_TOKEN`, `DESI
 5. ~~Markdown change notes per revision~~ (v0.8)
 6. ~~circuit/tb/sim library taxonomy with sim refs~~ (v0.9)
 7. ~~project-bound process (PDK) stamped into revisions and snapshots~~ (v0.10)
+8. ~~read-only PDK registry, option validation, drift detection~~ (v0.11)
 4. ~~backup/restore/verify and generation rollback~~ (v0.6)
 5. 3-way diff and merge policies
 6. ~~check-in/out modes, revert and snapshot rollback~~ (v0.4)

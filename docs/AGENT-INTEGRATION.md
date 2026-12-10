@@ -52,6 +52,16 @@ context(project)                      # what exists, what is leased, recent snap
   -> report: what changed, evidence, open questions
 ```
 
+## PDK is read-only and must be confirmed
+
+- Never modify PDK/model/tech files, and never register or change a PDK — registration and project
+  process confirmation are **admin-only** actions.
+- Before simulating, read `process get <project>` and check: process name (code), **version**,
+  `options` (metal stack, MIM cap, ...), `integrity.ok`. If any is missing or drifted, stop and ask for
+  confirmation; do not guess.
+- `checkin` is stamped with that binding. A PDK drift (`409`) means the files changed since confirmation
+  — re-confirm with an admin; `force_pdk=true` only if explicitly decided and explained in the note.
+
 ## Process (PDK) is per project
 
 - Before any sim, read the project process: `designctl process get <project>`. Do not assume a PDK.

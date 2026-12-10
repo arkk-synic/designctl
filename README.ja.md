@@ -8,7 +8,7 @@ designctl は、複数の AI エージェントが同じチッププロジェク
 
 Git の代替ではありません。Git はコードを管理し、**designctl は設計データ**（ネットリスト、セルビュー、レイアウト成果物、モデル、シミュレーションデッキ）を管理します。すべてのオブジェクトには内容アドレス指定のリビジョン、書き込みリース、再構築可能なスナップショット、監査可能なエビデンス、そして人間が読めるレビューページがあります。
 
-ステータス: **MVP (v0.10.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
+ステータス: **MVP (v0.11.0)**。ファイル/パッケージ、マージプレビュー+競合検出付きブランチ、wait/takeover 付きチェックアウト、revert/ロールバック、検証付きバックアップ/リストア、ゲート、ロール、スナップショット diff、GC。単一ノード。エージェント編成やマルチエージェント実験向けであり、まだ本番のサインオフシステムではありません。
 
 ## なぜ必要か
 
@@ -40,6 +40,7 @@ designctl はその欠けた層です。**機械優先、人間が確認可能**
 | **無変更チェックイン** | 内容が同じならリースを解放し、リビジョンを作らない |
 | **楽観的チェックイン** | `checkin` は `base_rev` 必須。古い base は `409`（無言の上書きを防ぐ） |
 | **スナップショット** | 不変の `path -> revision` マニフェスト。restore はツリーを再構築し全 sha256 を検証 |
+| **読み取り専用 PDK レジストリ** | PDK は admin が一度登録（root・主要ファイル+sha256・版・許容オプション: メタル層/MIM 容量など）。設計者・エージェントは使用のみ |
 | **プロジェクト単位のプロセス(PDK)** | 各プロジェクトが独自のプロセス/PDK（名前・版・パス・コーナー）を束縛。sim リビジョンとスナップショットは使用プロセスを刻印 |
 | **アナログライブラリ分類** | `circuit` / `tb` / `sim` ライブラリを定義可能。sim リビジョンは使用した circuit/tb リビジョンを `refs` で固定 |
 | **変更ノート（Markdown）** | 各リビジョンに Markdown ノート（問題/要件/変更/理由/検証）を添付。リビジョン単位で取得、レビュー画面にも表示 |
@@ -142,6 +143,25 @@ $CLI restore-snapshot  chip cellview-v1
 $CLI gate set chip --command 'python3 scripts/regress.py' --actor human
 $CLI checkin chip amp/netlist.scs --actor A --ticket T1 --base 3 -m "fix"
 $CLI snapshot chip milestone-2 --actor A --require-gate
+```
+
+## PDK は読み取り専用・要確認の入力
+
+PDK は designctl から**変更できません**。登録も admin のみです。
+
+- `pdk register` は **admin 専用**：名前（プロセスコード）、版、root、主要ファイル（sha256 記録）、許容 **オプション**（メタル層、MIM 容量など）。
+- プロジェクトのプロセス設定は**版を明示**し、オプションを選択（不正値は拒否）。例: `metal_stack=1P6M`、`mim_cap=MIM_2fF`。
+- `process set` も **admin 専用**で、`confirmed_by` / `confirmed_at` を記録（この PDK 版+オプションで進める明示確認）。
+- 登録後に PDK ファイルが変わると **sha256 ドリフト**として検出され、再確認まで check-in は 409。意図的な上書きは `force_pdk` + 変更ノート必須。
+- PDK ファイル自体はストアに入れず、パス+ハッシュのみ記録。
+
+```bash
+designctl pdk register tsmc180bcd_gen2 v1p6b --root /home/syc/pdk/tsmc180bcd_gen2 \
+  --files=/home/syc/pdk/.../c018.scs \
+  --option metal_stack=1P5M,1P6M --option mim_cap=MIM_1fF,MIM_2fF
+designctl process set chip --name tsmc180bcd_gen2 --version v1p6b \
+  --process-code T18BCD --option metal_stack=1P6M --option mim_cap=MIM_2fF --corners tt,ff,ss
+designctl process get chip
 ```
 
 ## プロジェクト単位のプロセス（PDK）
@@ -284,7 +304,9 @@ fast-forward、両側が同じオブジェクトを変更した場合は 409（`
 | POST | `/project` | プロジェクト作成 |
 | POST | `/block` | ブロック作成 |
 | POST | `/checkout` | `mode=read/write`、`rev=N`、`paths=[...]` バッチ、`branch` |
-| POST | `/process` | プロジェクトのプロセス/PDK を設定 |
+| POST | `/pdk` | PDK 登録（admin 専用・以後読み取り専用） |
+| GET | `/pdks` | 登録済み PDK と整合性状態 |
+| POST | `/process` | プロジェクトのプロセス/PDK を確認・設定（admin） |
 | GET | `/process` | プロジェクトのプロセスを取得 |
 | POST | `/library` | circuit/tb/sim ライブラリ作成 |
 | GET | `/libraries` | ライブラリ一覧（オブジェクト数付き） |
@@ -364,6 +386,7 @@ $DESIGNCTL_STORE/                 (既定 ~/.local/share/designctl/store)
 5. ~~リビジョン単位の Markdown 変更ノート~~ (v0.8)
 6. ~~circuit/tb/sim ライブラリ分類と sim refs~~ (v0.9)
 7. ~~プロジェクト単位プロセス(PDK)の刻印~~ (v0.10)
+8. ~~読み取り専用 PDK レジストリ・オプション検証・ドリフト検出~~ (v0.11)
 4. ~~バックアップ/リストア/検証と世代ロールバック~~ (v0.6)
 5. 3-way diff とマージポリシー
 6. ~~チェックイン/アウトのモード、revert とスナップショットロールバック~~ (v0.4)

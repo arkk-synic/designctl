@@ -171,17 +171,54 @@ def main():
                                             "actor": actor, "ticket": ticket,
                                             "force": "--force" in rest,
                                             "dest": arg(rest, "--dest")}))
-        elif cmd == "process":
-            if rest and rest[0] == "set":
-                body = {"project": rest[1], "actor": actor}
-                for flag, key in (("--name", "name"), ("--version", "version"), ("--pdk", "pdk"),
-                                  ("--models", "models"), ("--notes", "notes")):
+        elif cmd == "pdk":
+            if rest and rest[0] == "register":
+                body = {"name": rest[1], "version": rest[2], "actor": actor}
+                for flag, key in (("--root", "root"), ("--models", "models"), ("--notes", "notes")):
                     v = arg(rest, flag)
                     if v is not None:
                         body[key] = v
-                corners = arg(rest, "--corners")
-                if corners:
-                    body["corners"] = [c.strip() for c in corners.split(",") if c.strip()]
+                files = [x for x in rest if "--files=" in x]
+                if files:
+                    body["files"] = [f.split("--files=", 1)[1] for f in files]
+                opts = [x.split("--option=", 1)[1] for x in rest if "--option=" in x]
+                if opts:
+                    body["options"] = {}
+                    for spec in opts:
+                        key, vals = spec.split("=", 1)
+                        body["options"][key] = [v.strip() for v in vals.split(",")]
+                emit(call("POST", "/pdk", body))
+            elif rest and rest[0] == "list":
+                q = []
+                if arg(rest, "--name"):
+                    q.append("name=" + arg(rest, "--name"))
+                if arg(rest, "--version"):
+                    q.append("version=" + arg(rest, "--version"))
+                emit(call("GET", "/pdks" + (("?" + "&".join(q)) if q else "")))
+            else:
+                print("usage: designctl pdk register|list ...", file=sys.stderr)
+                return 2
+        elif cmd == "process":
+            if rest and rest[0] == "set":
+                body = {"project": rest[1], "actor": actor}
+                if arg(rest, "--process-file"):
+                    body["process"] = json.load(open(arg(rest, "--process-file"), encoding="utf-8"))
+                else:
+                    for flag, key in (("--name", "name"), ("--version", "version"), ("--pdk", "pdk"),
+                                      ("--models", "models"), ("--notes", "notes"),
+                                      ("--pdk-id", "pdk_id"), ("--process-code", "process_code")):
+                        v = arg(rest, flag)
+                        if v is not None:
+                            body[key] = v
+                    corners = arg(rest, "--corners")
+                    if corners:
+                        body["corners"] = [c.strip() for c in corners.split(",") if c.strip()]
+                    opts = [x.split("--option=", 1)[1] for x in rest if "--option=" in x]
+                    if opts:
+                        body["options"] = {}
+                        for spec in opts:
+                            key, val = spec.split("=", 1)
+                            body["options"][key] = val
                 emit(call("POST", "/process", body))
             elif rest and rest[0] == "get":
                 emit(call("GET", f"/process?project={rest[1]}"))

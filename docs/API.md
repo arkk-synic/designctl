@@ -46,7 +46,36 @@ curl -s -X POST localhost:3091/project \
 # {"ok":true,"project":"chip","id":"prj-..."}
 ```
 
+### POST /pdk  (admin) / GET /pdks
+
+Register a PDK once. Registration records the root, key files with sha256, version and allowed options.
+After registration the PDK is read-only (there is no update/delete API); editing files on disk is
+detected as drift.
+
+```bash
+curl -s -X POST localhost:3091/pdk -H "X-Design-Token: $ADMIN" \
+  -d '{"name":"tsmc180bcd_gen2","version":"v1p6b","root":"/home/syc/pdk/tsmc180bcd_gen2",
+       "files":["/home/syc/pdk/.../c018.scs"],
+       "options":{"metal_stack":["1P5M","1P6M"],"mim_cap":["MIM_1fF","MIM_2fF"]}}'
+# {"ok":true,"id":"pdk-...","name":"tsmc180bcd_gen2","version":"v1p6b","files":[...],"options":{...}}
+```
+
+`GET /pdks?name=&version=` lists registered PDKs with a live `integrity` check.
+
 ### POST /process / GET /process?project=chip
+
+Set/confirm the project process. **Admin only.** `version` is required; if `pdk_id` (or name+version)
+matches a registered PDK, the chosen `options` are validated against the allowed values, and
+`confirmed_by`/`confirmed_at` are recorded. `integrity` reports whether the PDK files still match.
+
+```bash
+curl -s -X POST localhost:3091/process -H "X-Design-Token: $ADMIN" \
+  -d '{"project":"chip","process":{"name":"tsmc180bcd_gen2","version":"v1p6b",
+       "pdk_id":"pdk-...","process_code":"T18BCD",
+       "options":{"metal_stack":"1P6M","mim_cap":"MIM_2fF"},"corners":["tt","ff","ss"]}}'
+```
+
+## Project process binding
 
 Bind a process (PDK) to the project. It is stamped into every new sim revision and captured by snapshots.
 
@@ -137,9 +166,12 @@ Fields: `project`, `path`, `actor`, `ticket`, `base_rev` (required unless `force
 `branch` (default `main`), `note` (optional Markdown change note, <= 64 KiB),
 `refs` (optional list of `{"path": "...", "rev": N}` pins; referenced objects and revisions must exist),
 `process` (optional: override the project process for this revision),
+`force_pdk` (optional bool: allow check-in even if the PDK drifted; must be justified in the note),
 `workspace_file` (optional, defaults to the ticket workspace path), `force` (bool).
 
-The revision is stamped with the project process unless `process` is given. `refs` is how a **sim**
+The revision is stamped with the project process unless `process` is given. If the registered PDK files
+drifted (sha256 changed), check-in returns `409` with the mismatched files until the process is
+re-confirmed or `force_pdk=true` is passed with a documented note. `refs` is how a **sim**
 revision records the exact circuit and testbench revisions it ran against:
 
 ```json
