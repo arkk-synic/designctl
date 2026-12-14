@@ -22,6 +22,7 @@ import subprocess
 import threading
 import time
 import uuid
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlparse, parse_qs
 
@@ -164,47 +165,49 @@ def db():
 
 
 def _columns(con, table):
-    try:
-        return {r[1] for r in con.execute(f"PRAGMA table_info({table})").fetchall()}
-    except sqlite3.OperationalError:
-        return set()
+    return {r[1] for r in con.execute(f"PRAGMA table_info({table})")}
 
 
 def _ensure_migrations(con):
-    """Upgrade v0.4 stores: add branch columns, rebuild the lease table, backfill heads."""
-    for table, col, ddl in (("revisions", "branch", "ALTER TABLE revisions ADD COLUMN branch TEXT DEFAULT 'main'"),
-                            ("snapshots", "branch", "ALTER TABLE snapshots ADD COLUMN branch TEXT DEFAULT 'main'")):
-        if table in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
-            if col not in _columns(con, table):
-                con.execute(ddl)
+    """Upgrade existing tables in the caller's transaction, including skipped releases."""
+    # CREATE TABLE IF NOT EXISTS leaves older layouts intact. Keep optional
+    # metadata NULL for historical records that never had it.
+    branch = "TEXT DEFAULT 'main'"
+    additions = {
+        "projects": {"process": "TEXT"},
+        "objects": {"library": "TEXT"},
+        "revisions": {"branch": branch, "note": "TEXT", "refs": "TEXT", "process": "TEXT"},
+        "snapshots": {"branch": branch, "process": "TEXT"},
+        "gates": {"require_json": "TEXT"},
+    }
+    for table, columns in additions.items():
+        existing = _columns(con, table)
+        for column, definition in columns.items():
+            if column not in existing:
+                con.execute(f"ALTER TABLE {table} ADD COLUMN {column} {definition}")
     # rebuild leases to key on (object, branch) once
-    if "leases" in {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'")}:
-        sql = con.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='leases'").fetchone()[0]
-        if "branch" not in sql:
-            con.execute("ALTER TABLE leases RENAME TO leases_v04")
-            con.execute("""CREATE TABLE leases(object_id TEXT, branch TEXT DEFAULT 'main', holder TEXT, ticket TEXT,
-                            expires_at REAL, created_at REAL, PRIMARY KEY(object_id, branch))""")
-            con.execute("INSERT OR IGNORE INTO leases(object_id,branch,holder,ticket,expires_at,created_at) "
-                        "SELECT object_id,'main',holder,ticket,expires_at,created_at FROM leases_v04")
-            con.execute("DROP TABLE leases_v04")
+    if "branch" not in _columns(con, "leases"):
+        con.execute("ALTER TABLE leases RENAME TO leases_v04")
+        con.execute("""CREATE TABLE leases(object_id TEXT, branch TEXT DEFAULT 'main', holder TEXT, ticket TEXT,
+                        expires_at REAL, created_at REAL, PRIMARY KEY(object_id, branch))""")
+        con.execute("INSERT INTO leases(object_id,branch,holder,ticket,expires_at,created_at) "
+                    "SELECT object_id,'main',holder,ticket,expires_at,created_at FROM leases_v04")
+        con.execute("DROP TABLE leases_v04")
     # backfill main branch heads from objects
     con.execute("""INSERT OR IGNORE INTO branch_heads(object_id, branch, rev, sha, updated_at)
                    SELECT id,'main',current_rev,current_sha,? FROM objects""", (time.time(),))
-    con.commit()
 
 
 def init():
     os.makedirs(BLOBS, exist_ok=True)
     os.makedirs(WS, exist_ok=True)
-    con = db()
-    con.executescript(SCHEMA)
-    _ensure_migrations(con)
-    con.commit()
-    ok = con.execute("PRAGMA quick_check").fetchone()[0]
-    if ok != "ok":
-        con.close()
-        raise RuntimeError(f"designctl store integrity check failed: {ok}")
-    con.close()
+    with closing(db()) as con, con:
+        # executescript commits any pending transaction before running its SQL.
+        con.executescript("BEGIN IMMEDIATE;\n" + SCHEMA)
+        _ensure_migrations(con)
+        ok = con.execute("PRAGMA quick_check").fetchone()[0]
+        if ok != "ok":
+            raise RuntimeError(f"designctl store integrity check failed: {ok}")
 
 
 def audit(con, actor, action, target, detail=None):

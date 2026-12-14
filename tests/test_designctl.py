@@ -3,6 +3,7 @@
 import json
 import os
 import socket
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -10,6 +11,8 @@ import time
 import unittest
 import urllib.error
 import urllib.request
+from contextlib import closing
+from unittest import mock
 
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 if ROOT not in sys.path:
@@ -1356,6 +1359,84 @@ class GovernanceOpsTest(unittest.TestCase):
         self.assertEqual(r["http"], 409)
         ntf = self.call("GET", "/notifications?project=govm")["notifications"]
         self.assertTrue(any(n["kind"] == "merge.conflict" for n in ntf))
+
+
+class StoreMigrationTest(unittest.TestCase):
+    def setUp(self):
+        import designctl as dc
+        self.dc = dc
+        tmp = tempfile.TemporaryDirectory(prefix="designctl-migration-")
+        self.addCleanup(tmp.cleanup)
+        paths = mock.patch.multiple(dc, STORE=tmp.name, DB=os.path.join(tmp.name, "design.db"),
+                                    BLOBS=os.path.join(tmp.name, "blobs"), WS=os.path.join(tmp.name, "workspaces"))
+        paths.start()
+        self.addCleanup(paths.stop)
+        # A populated v0.4 store, before branch support and optional metadata.
+        with closing(dc.db()) as con:
+            con.executescript("""
+                CREATE TABLE projects(id TEXT PRIMARY KEY, name TEXT UNIQUE, created_at REAL, meta TEXT);
+                CREATE TABLE objects(id TEXT PRIMARY KEY, project TEXT, block TEXT, path TEXT, kind TEXT,
+                    current_rev INTEGER DEFAULT 0, current_sha TEXT, updated_at REAL, UNIQUE(project,path));
+                CREATE TABLE revisions(id TEXT PRIMARY KEY, object_id TEXT, rev INTEGER, sha TEXT, size INTEGER,
+                    actor TEXT, ticket TEXT, message TEXT, created_at REAL, parents TEXT);
+                CREATE TABLE snapshots(id TEXT PRIMARY KEY, project TEXT, name TEXT, manifest TEXT, actor TEXT,
+                    created_at REAL);
+                CREATE TABLE gates(project TEXT PRIMARY KEY, command TEXT, enabled INTEGER DEFAULT 0, updated_at REAL);
+                CREATE TABLE leases(object_id TEXT PRIMARY KEY, holder TEXT, ticket TEXT, expires_at REAL, created_at REAL);
+                INSERT INTO projects VALUES('p','chip',1,'{}');
+                INSERT INTO objects VALUES('o','chip',NULL,'a','file',1,'abc',2);
+                INSERT INTO revisions VALUES('r','o',1,'abc',4,'A','T','first',2,'[]');
+                INSERT INTO snapshots VALUES('s','chip','old','{"a":{"rev":1}}','A',3);
+                INSERT INTO gates VALUES('chip','check',1,4);
+                INSERT INTO leases VALUES('o','A','T',100,5);
+            """)
+
+    def test_upgrade_and_reopen(self):
+        dc = self.dc
+        dc.init()
+        project = {"project": "chip"}
+        self.assertIsNone(dc.op_process_get(project)["process"])
+        self.assertEqual(dc.op_gate_get(project), dict(project, configured=True, command="check",
+                                                      enabled=True, require={}, updated_at=4))
+        self.assertEqual(dc.op_manifest(project)["manifest"]["a"],
+                         {"rev": 1, "sha256": "abc", "kind": "file", "library": None})
+        snap = dc.op_manifest(dict(project, snapshot="old"))
+        self.assertEqual((snap["branch"], snap["process"], snap["manifest"]), ("main", None, {"a": {"rev": 1}}))
+        rev, = dc.op_history(dict(project, path="a", notes=True))["revisions"]
+        self.assertEqual((rev["branch"], rev["note"], rev["refs"], rev["process"]), ("main", None, None, None))
+        with closing(dc.db()) as con, con:
+            con.execute("UPDATE revisions SET note='kept'")
+            con.execute("UPDATE branch_heads SET updated_at=42")
+        dc.init()
+        with closing(dc.db()) as con:
+            self.assertEqual([tuple(r) for r in con.execute("SELECT * FROM leases")], [("o", "main", "A", "T", 100, 5)])
+            self.assertEqual([tuple(r) for r in con.execute("SELECT * FROM branch_heads")], [("o", "main", 1, "abc", 42)])
+            self.assertEqual(con.execute("SELECT note FROM revisions").fetchone()[0], "kept")
+
+    def test_partial_upgrade_preserves_metadata(self):
+        dc = self.dc
+        with closing(dc.db()) as con:
+            con.executescript("""
+                ALTER TABLE revisions ADD COLUMN branch TEXT DEFAULT 'main';
+                ALTER TABLE revisions ADD COLUMN note TEXT;
+                UPDATE revisions SET note='kept', branch='dev';
+                ALTER TABLE snapshots ADD COLUMN branch TEXT DEFAULT 'main';
+                UPDATE snapshots SET branch='dev';
+            """)
+        dc.init()
+        rev, = dc.op_history({"project": "chip", "path": "a", "notes": True})["revisions"]
+        self.assertEqual((rev["branch"], rev["note"], rev["refs"], rev["process"]), ("dev", "kept", None, None))
+        self.assertEqual(dc.op_manifest({"project": "chip", "snapshot": "old"})["branch"], "dev")
+
+    def test_failed_backfill_rolls_back_schema_and_leases(self):
+        dc = self.dc
+        with closing(dc.db()) as con:
+            con.execute("CREATE TABLE branch_heads(object_id TEXT PRIMARY KEY)")
+            before = list(con.iterdump())
+        with self.assertRaises(sqlite3.OperationalError):
+            dc.init()
+        with closing(dc.db()) as con:
+            self.assertEqual(list(con.iterdump()), before)
 
 
 if __name__ == "__main__":
